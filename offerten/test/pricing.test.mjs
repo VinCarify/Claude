@@ -1,0 +1,755 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { loadLib } from "./load.mjs";
+
+const P = loadLib("pricing.js").CarifyPricing;
+const M = loadLib("format.js", "defaults.js", "model.js").CarifyModel;
+// Objects from the vm context have other prototypes; compare plain copies.
+const plain = (v) => JSON.parse(JSON.stringify(v));
+
+// Invented cars and generic parameters only – never real CARIFY prices or calculations in tests.
+const START = "2026-12-08";
+const OPTS = { start: START, kmPerMonth: 1750, vatRate: 8.1 };
+const usedCar = (extra) => ({ price: 50000, newPrice: 70000, firstReg: "2024-12", km: 30000, ps: 200, fuel: "petrol", ...extra });
+const withParams = (patch) => ({ ...P.defaultParams(), ...patch });
+const codes = (r) => plain(r.warnings).map((w) => w.code);
+const row = (r, term) => r.rows.find((x) => x.term === term);
+const sum = (obj) => Object.values(obj).reduce((s, n) => s + n, 0);
+
+// Every number is finite and not -0 (checked on the raw result: JSON would hide NaN and -0).
+function assertClean(value, path = "result") {
+  if (typeof value === "number") {
+    assert.ok(Number.isFinite(value), `${path} is ${value}`);
+    assert.ok(!Object.is(value, -0), `${path} is -0`);
+  } else if (Array.isArray(value)) value.forEach((v, i) => assertClean(v, `${path}[${i}]`));
+  else if (value && typeof value === "object") for (const [k, v] of Object.entries(value)) assertClean(v, `${path}.${k}`);
+}
+
+// A complete, valid import file with generic values.
+function pkg() {
+  return {
+    schema: "carify-preisschaetzung/1",
+    label: "Testkalkulation",
+    exportedAt: "2026-12-01",
+    paymentFeePct: 2.5,
+    margins: [
+      { term: 1, pct: 22 },
+      { term: 6, pct: 18 },
+      { term: 12, pct: 14 },
+    ],
+    cheapBonus: { belowChf: 30000, addPct: 2, basis: "newPrice" },
+    depreciation: { base: -0.1, year1: -0.12, year2: -0.09, later: -0.06, kmFactor: -0.25, kmScale: 60000, evPerYear: -0.03 },
+    interestPct: 4,
+    maintenance: { monthly: 40, perKmRp: 2, perKmRpPer10k: 0.4 },
+    taxes: { yearly: 280, perPs: 0.6 },
+    oneTime: { registration: 120, handover: 300 },
+    insurance: { yearly: 1000, pctOfNewPrice: 1.5 },
+  };
+}
+
+test("estimate matches a fully hand-computed example", () => {
+  // Generic parameters that keep the arithmetic simple: one year keeps exactly 90 % of the value,
+  // km do not change the value.
+  const params = withParams({
+    depreciation: { base: 0, year1: Math.log(0.9), year2: 0, later: 0, kmFactor: 0, evPerYear: 0 },
+    interestPct: 3.6,
+    maintenance: { monthly: 50, perKmRp: 2, perKmRpPer10k: 0.5 },
+  });
+  const car = { price: 54050, newPrice: 60000, isNew: true, ps: 200, fuel: "petrol" };
+  const r = P.estimate(car, { start: START, kmPerMonth: 1000, vatRate: 8.1, terms: [12] }, params);
+  assert.equal(r.ok, true);
+  assert.deepEqual(plain(r.warnings), []);
+  const x = r.rows[0];
+  // V0 = 54'050 / 1.081 = 50'000 net; after 12 months V1 = 50'000 × 0.9 = 45'000
+  assert.equal(x.startNet, 50000);
+  assert.equal(x.endNet, 45000);
+  assert.equal(x.ratio, 0.9);
+  // depreciation (50'000 − 45'000) / 12 = 416.67; interest (50'000 + 45'000) / 2 × 3.6 % / 12 = 142.50
+  // maintenance 50 + 1'000 km × (2 + 0.5 × 60'000 / 10'000) Rp = 50 + 1'000 × 5 Rp = 100
+  // taxes (300 + 0.5 × 200 PS) / 12 = 33.33; one-time (150 + 250) / 12 = 33.33
+  assert.deepEqual(plain(x.parts), { depreciation: 416.67, interest: 142.5, maintenance: 100, taxes: 33.33, oneTime: 33.33, markup: 0, adjust: 0 });
+  assert.equal(x.depreciationFull, 416.67);
+  // sum 725.83 -> D excl. 726 (rounded up); D incl. 726 × 1.081 = 784.81 -> 785
+  assert.equal(x.dExcl, 726);
+  assert.equal(x.dIncl, 785);
+  assert.equal(x.dInclProposed, 785);
+  // whole francs for the waterfall: the largest remainders (.67 and .50) get the two missing francs
+  assert.deepEqual(plain(x.partsChf), { depreciation: 417, interest: 143, maintenance: 100, taxes: 33, oneTime: 33, markup: 0, adjust: 0 });
+  // insurance (1'200 + 2 % × 60'000) / 12 = 2'400 / 12 = 200
+  assert.equal(r.insYear, 2400);
+  assert.equal(x.insMonth, 200);
+  // v = 0.081 / 1.081 = 0.074931; den = 1 − 0.02 − 0.074931 − 0.15 = 0.755069
+  // P incl. exact = (785 × (1 − 0.074931) + 200) / 0.755069 = 926.1795 / 0.755069 = 1'226.62
+  // P excl. = 1'226.62 / 1.081 = 1'134.70 -> 1'135; P incl. = 1'135 × 1.081 = 1'226.94 -> 1'227
+  assert.equal(x.pExcl, 1135);
+  assert.equal(x.pIncl, 1227);
+  // fee 2 % × 1'227 = 24.54; VAT share (1'227 − 785) × 0.074931 = 33.12
+  // net margin 1'227 − 785 − 200 − 24.54 − 33.12 = 184.34 = 15.02 % of 1'227 -> 15.0
+  assert.equal(x.fee, 24.54);
+  assert.equal(x.vatShare, 33.12);
+  assert.equal(x.netMargin, 184.34);
+  assert.equal(x.marginPct, 15);
+  assert.equal(x.targetPct, 15);
+  assert.equal(x.error, null);
+});
+
+test("estimate returns all documented fields", () => {
+  const r = P.estimate(usedCar(), OPTS);
+  const top = ["ok", "errors", "warnings", "vehicle", "priceGross", "vatRate", "a0", "ageYears", "k0", "newPriceUsed", "newPriceEstimated", "newPriceFactor", "kmPerMonth", "insYear", "dealerFactor", "dealerAdjustPct", "rows"];
+  for (const key of top) assert.ok(key in r, key);
+  const fields = ["term", "targetPct", "basePct", "bonusPct", "dExcl", "dIncl", "dInclProposed", "insMonth", "pExcl", "pIncl", "fee", "vatShare", "netMargin", "marginPct", "parts", "partsChf", "depreciationFull", "startNet", "endNet", "ratio", "error"];
+  for (const key of fields) assert.ok(key in r.rows[0], key);
+  const parts = ["depreciation", "interest", "maintenance", "taxes", "oneTime", "markup", "adjust"];
+  assert.deepEqual(plain(Object.keys(r.rows[0].parts)), parts);
+  assert.deepEqual(plain(Object.keys(r.rows[0].partsChf)), parts);
+  assert.deepEqual(plain(r.rows.map((x) => x.term)), [1, 3, 6, 12, 18, 24, 36, 48]);
+  assert.equal(r.kmPerMonth, 1750);
+  assert.equal(r.priceGross, 50000);
+  assert.equal(r.newPriceFactor, 1.4); // 70'000 / 50'000
+  assert.equal(r.dealerFactor, 1);
+  assert.equal(r.dealerAdjustPct, 0);
+  assertClean(r);
+});
+
+test("targetMargin takes the entry with the largest term up to T, else the smallest term", () => {
+  // given unsorted: normalizeParams sorts by term
+  const params = withParams({
+    margins: [
+      { term: 48, pct: 10 },
+      { term: 1, pct: 30 },
+      { term: 3, pct: 25 },
+      { term: 6, pct: 20 },
+      { term: 12, pct: 15 },
+    ],
+  });
+  const expected = { 1: 30, 2: 30, 3: 25, 5: 25, 6: 20, 9: 20, 12: 15, 30: 15, 47: 15, 48: 10, 60: 10 };
+  for (const [term, pct] of Object.entries(expected)) {
+    assert.deepEqual(plain(P.targetMargin(Number(term), { price: 50000 }, null, params)), { basePct: pct, bonusPct: 0, pct }, `T = ${term}`);
+  }
+  // a table that starts at 3 months: shorter terms use the first entry (not the largest pct)
+  const late = withParams({ margins: [{ term: 3, pct: 18 }, { term: 12, pct: 22 }] });
+  assert.equal(P.targetMargin(1, { price: 50000 }, null, late).pct, 18);
+  // the estimate uses the same lookup
+  const r = P.estimate(usedCar(), { ...OPTS, terms: [1, 2, 47, 60] }, params);
+  assert.deepEqual(plain(r.rows.map((x) => [x.term, x.targetPct])), [[1, 30], [2, 30], [47, 15], [60, 10]]);
+});
+
+test("cheap bonus applies strictly below the threshold, for listing price and new price", () => {
+  const byPrice = withParams({ cheapBonus: { belowChf: 40000, addPct: 5, basis: "price" } });
+  const below = P.estimate(usedCar({ price: 39999, newPrice: 52000 }), OPTS, byPrice);
+  const at = P.estimate(usedCar({ price: 40000, newPrice: 52000 }), OPTS, byPrice);
+  assert.ok(below.rows.every((x) => x.bonusPct === 5 && x.basePct === 15 && x.targetPct === 20));
+  assert.ok(at.rows.every((x) => x.bonusPct === 0 && x.targetPct === 15));
+  assert.deepEqual(plain(below.warnings.find((w) => w.code === "cheapBonus")), {
+    code: "cheapBonus",
+    field: "price",
+    level: "info",
+    text: "Mindestmarge +5 %-Punkte (unter CHF 40'000).",
+  });
+  assert.ok(!codes(at).includes("cheapBonus"));
+  assert.ok(row(below, 12).pIncl > row(at, 12).pIncl);
+  assert.equal(P.targetMargin(12, { price: 39999 }, null, byPrice).bonusPct, 5);
+  assert.equal(P.targetMargin(12, { price: 40000 }, null, byPrice).bonusPct, 0);
+
+  const byNew = withParams({ cheapBonus: { belowChf: 40000, addPct: 2.5, basis: "newPrice" } });
+  assert.equal(row(P.estimate(usedCar({ price: 30000, newPrice: 39999 }), OPTS, byNew), 12).bonusPct, 2.5);
+  assert.equal(row(P.estimate(usedCar({ price: 30000, newPrice: 40000 }), OPTS, byNew), 12).bonusPct, 0);
+  assert.equal(P.targetMargin(12, { price: 90000 }, 39999, byNew).pct, 17.5);
+  assert.equal(P.targetMargin(12, { price: 90000 }, 40000, byNew).pct, 15);
+  // the bonus rests on an estimated new price: say so
+  const guessed = P.estimate(usedCar({ price: 20000, newPrice: null }), OPTS, byNew);
+  assert.ok(guessed.newPriceEstimated && guessed.newPriceUsed < 40000);
+  assert.deepEqual(codes(guessed).slice(-2), ["cheapBonus", "cheapBonusEstimated"]);
+  assert.equal(guessed.warnings.find((w) => w.code === "cheapBonus").text, "Mindestmarge +2.5 %-Punkte (unter CHF 40'000).");
+  assert.ok(!codes(P.estimate(usedCar({ price: 30000, newPrice: 39999 }), OPTS, byNew)).includes("cheapBonusEstimated"));
+});
+
+test("seeded grid: margin reached, VAT exactly like the offers, waterfall adds up, no NaN", () => {
+  let seed = 20261208;
+  const rnd = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const pick = (list) => list[Math.floor(rnd() * list.length)];
+  const fuels = ["petrol", "diesel", "hybrid", "phev", "electric", "gas", ""];
+  let rows = 0;
+  for (let i = 0; i < 60; i++) {
+    const price = Math.round(5000 + rnd() * 145000);
+    const car = {
+      price,
+      newPrice: rnd() < 0.5 ? Math.round(price * (1 + rnd())) : null,
+      firstReg: rnd() < 0.85 ? `${2012 + Math.floor(rnd() * 15)}-${String(1 + Math.floor(rnd() * 12)).padStart(2, "0")}` : "",
+      km: rnd() < 0.85 ? Math.round(rnd() * 200000) : null,
+      ps: rnd() < 0.9 ? Math.round(60 + rnd() * 540) : null,
+      fuel: pick(fuels),
+      isNew: rnd() < 0.1,
+      priceVatExcl: rnd() < 0.1,
+    };
+    const base = 5 + Math.floor(rnd() * 25);
+    const params = withParams({
+      margins: [
+        { term: 1, pct: base + 10 },
+        { term: 6, pct: base + 5 },
+        { term: 12, pct: base + 2.5 },
+        { term: 24, pct: base },
+      ],
+      cheapBonus: { belowChf: 40000, addPct: pick([0, 1.5, 3]), basis: pick(["price", "newPrice"]) },
+      depreciationCoveragePct: pick([50, 100, 120]),
+      dealerMarkupPct: pick([0, 2.5, 8]),
+      paymentFeePct: pick([0, 1.5, 2.9]),
+      roundTo: pick([1, 5, 10]),
+    });
+    for (const km of [500, 1750, 4000]) {
+      const dealerFactor = rnd() < 0.2 ? 0.8 + rnd() * 0.6 : undefined;
+      const r = P.estimate(car, { start: START, kmPerMonth: km, vatRate: 8.1, dealerFactor }, params);
+      const at = `${JSON.stringify(car)} km ${km}`;
+      assertClean(r, at);
+      assert.equal(r.ok, true, at);
+      assert.equal(new Set(codes(r)).size, r.warnings.length, `unique codes ${at}`);
+      assert.ok(r.warnings.every((w) => ["fix", "info"].includes(w.level) && typeof w.text === "string" && typeof w.field === "string"));
+      for (const x of r.rows) {
+        rows += 1;
+        const where = `${at} T ${x.term}`;
+        assert.equal(x.error, null, where);
+        assert.ok(x.marginPct >= x.targetPct - 0.01, `margin ${where}`);
+        assert.ok((x.netMargin / x.pIncl) * 100 >= x.targetPct - 0.01, `net margin ${where}`);
+        assert.equal(x.pIncl, M.vatIncl(x.pExcl, 8.1), `P incl. ${where}`);
+        assert.equal(x.dIncl, M.vatIncl(x.dExcl, 8.1), `D incl. ${where}`);
+        assert.ok(Number.isInteger(x.dExcl) && x.pExcl % params.roundTo === 0, where);
+        assert.ok(Object.values(x.partsChf).every(Number.isInteger), where);
+        assert.equal(sum(x.partsChf), x.dExcl, `waterfall ${where}`);
+        assert.ok(x.ratio > 0 && x.ratio <= 1 && x.endNet <= x.startNet, where);
+      }
+    }
+  }
+  assert.ok(rows >= 300, `only ${rows} rows`);
+});
+
+test("rounding: P excl. 1'284 gives P incl. 1'388 and float noise never adds a franc", () => {
+  assert.equal(M.vatIncl(1284, 8.1), 1388); // 1'284 × 1.081 = 1'388.004
+  assert.equal(P.ceilChf(1284 * 1.081), 1388);
+  assert.equal(P.ceilChf(1100.0000000000002), 1100);
+  assert.equal(P.round2(1.005), 1.01);
+  // No value loss, interest, insurance, fee or margin: D = maintenance 1'284 CHF/month,
+  // D incl. 1'388, P incl. exact 1'388 -> P excl. 1'388 / 1.081 = 1'283.996 -> 1'284 -> P incl. 1'388
+  const flat = withParams({
+    paymentFeePct: 0,
+    margins: [{ term: 1, pct: 0 }],
+    depreciation: { base: 0, year1: 0, year2: 0, later: 0, kmFactor: 0, evPerYear: 0 },
+    interestPct: 0,
+    maintenance: { monthly: 1284, perKmRp: 0, perKmRpPer10k: 0 },
+    taxes: { yearly: 0, perPs: 0 },
+    oneTime: { registration: 0, handover: 0 },
+    insurance: { yearly: 0, pctOfNewPrice: 0 },
+  });
+  const r = P.estimate({ price: 30000, isNew: true }, { ...OPTS, terms: [12] }, flat);
+  const x = r.rows[0];
+  assert.deepEqual([x.dExcl, x.dIncl, x.pExcl, x.pIncl, x.netMargin], [1284, 1388, 1284, 1388, 0]);
+  // 300.04 + 1.20 / 12 + 10.32 / 12 is 301 exactly, in floating point 301.00000000000006
+  assert.equal(Math.ceil(300.04 + 1.2 / 12 + 10.32 / 12), 302);
+  const noisy = withParams({ ...flat, maintenance: { monthly: 300.04, perKmRp: 0, perKmRpPer10k: 0 }, taxes: { yearly: 1.2, perPs: 0 }, oneTime: { registration: 10.32, handover: 0 } });
+  const n = P.estimate({ price: 30000, isNew: true }, { ...OPTS, terms: [12] }, noisy).rows[0];
+  assert.equal(n.dExcl, 301);
+  assert.equal(n.dIncl, 326); // 301 × 1.081 = 325.38
+  assert.equal(sum(n.partsChf), 301);
+});
+
+test("a new car has age 0; electric cars lose more value than petrol ones", () => {
+  const fresh = P.estimate({ price: 45000, newPrice: 46000, isNew: true, km: 10, ps: 150, fuel: "petrol" }, OPTS);
+  assert.equal(fresh.a0, 0);
+  assert.equal(fresh.ageYears, 0);
+  assert.equal(fresh.k0, 10);
+  assert.deepEqual(plain(fresh.warnings), []);
+  const petrol = P.estimate(usedCar(), OPTS);
+  const electric = P.estimate(usedCar({ fuel: "electric" }), OPTS);
+  assert.deepEqual(plain(electric.warnings), [{ code: "electric", field: "fuel", level: "info", text: "Elektroauto: stärkerer Wertverlust eingerechnet." }]);
+  assert.ok(!codes(petrol).includes("electric"));
+  for (const term of [1, 12, 48]) {
+    assert.ok(row(electric, term).ratio < row(petrol, term).ratio, `ratio T ${term}`);
+    assert.ok(row(electric, term).depreciationFull > row(petrol, term).depreciationFull, `loss T ${term}`);
+    assert.ok(row(electric, term).dExcl > row(petrol, term).dExcl, `D T ${term}`);
+  }
+  // the curve: base −0.15, year 1 −0.15, km −0.30 × ln(1 + 50'000 / 50'000), electric −0.04 per year
+  assert.equal(P.lnResidual(0, 0, false), -0.15);
+  assert.ok(Math.abs(P.lnResidual(1, 0, false) - -0.3) < 1e-12);
+  assert.ok(Math.abs(P.lnResidual(1, 0, true) - -0.34) < 1e-12);
+  assert.ok(Math.abs(P.lnResidual(0, 50000, false) - (-0.15 - 0.3 * Math.log(2))) < 1e-12);
+});
+
+test("evBase moves the estimated new price but not the depreciation ratio", () => {
+  const shift = withParams({ depreciation: { evBase: -0.2 } });
+  const ev = usedCar({ fuel: "electric", newPrice: null });
+  const before = P.estimate(ev, OPTS);
+  const after = P.estimate(ev, OPTS, shift);
+  // lnRV is 0.2 lower for electric cars -> new price × e^0.2 = × 1.22 (rounded to 100)
+  assert.ok(after.newPriceUsed > before.newPriceUsed);
+  assert.ok(Math.abs(after.newPriceUsed / before.newPriceUsed - Math.exp(0.2)) < 0.01);
+  for (const term of [1, 12, 48]) assert.equal(row(after, term).ratio, row(before, term).ratio);
+  assert.ok(Math.abs(P.lnResidual(2, 30000, true, shift) - P.lnResidual(2, 30000, true) + 0.2) < 1e-12);
+  // petrol cars are not affected
+  const petrol = usedCar({ newPrice: null });
+  assert.equal(P.estimate(petrol, OPTS, shift).newPriceUsed, P.estimate(petrol, OPTS).newPriceUsed);
+});
+
+test("depreciation coverage 50 % halves the depreciation part", () => {
+  const full = P.estimate(usedCar(), OPTS);
+  const half = P.estimate(usedCar(), OPTS, withParams({ depreciationCoveragePct: 50 }));
+  for (const term of [1, 12, 48]) {
+    const a = row(full, term);
+    const b = row(half, term);
+    assert.equal(b.depreciationFull, a.depreciationFull);
+    assert.equal(a.parts.depreciation, a.depreciationFull);
+    assert.ok(Math.abs(b.parts.depreciation - a.parts.depreciation / 2) <= 0.01, `T ${term}`);
+    assert.ok(b.dExcl < a.dExcl);
+  }
+});
+
+test("age and km are estimated from each other when one is missing", () => {
+  const params = withParams({ kmPerYearTypical: 15000 });
+  // used, no first registration, 81'000 km -> 81'000 / 15'000 = 5.4 years
+  const byKm = P.estimate(usedCar({ firstReg: "", km: 81000 }), OPTS, params);
+  assert.equal(byKm.a0, 5.4);
+  assert.equal(byKm.ageYears, 5.4);
+  assert.equal(byKm.k0, 81000);
+  assert.deepEqual(plain(byKm.warnings), [{ code: "ageFromKm", field: "firstReg", level: "fix", text: "Erstzulassung fehlt – Alter aus den Kilometern geschätzt." }]);
+  // used, no km, registered 11.2021: 15.11.2021 -> 08.12.2026 = 1'849 days = 5.06 years -> ~75'900 km
+  const byAge = P.estimate(usedCar({ firstReg: "2021-11", km: null }), OPTS, params);
+  assert.equal(byAge.a0, 5.06);
+  assert.ok(Math.abs(byAge.k0 - 75000) < 1500);
+  assert.equal(byAge.k0, Math.round((1849 / 365.25) * 15000));
+  assert.deepEqual(plain(byAge.warnings), [{ code: "kmFromAge", field: "km", level: "fix", text: "Kilometerstand fehlt – aus dem Alter geschätzt." }]);
+  // first registration after the start: flagged and not treated as new; age from the km
+  const future = P.estimate(usedCar({ firstReg: "2027-03", km: 45000 }), OPTS, params);
+  assert.deepEqual(codes(future), ["firstRegFuture", "ageFromKm"]);
+  assert.equal(future.a0, 3);
+  assert.equal(future.vehicle.firstReg, "2027-03");
+  // new car with a first registration over half a year ago: the age counts
+  const oldNew = P.estimate({ price: 40000, newPrice: 45000, isNew: true, firstReg: "2025-01", ps: 150 }, OPTS, params);
+  assert.deepEqual(codes(oldNew), ["newButOld"]);
+  assert.equal(oldNew.a0, 1.89); // 15.01.2025 -> 08.12.2026 = 692 days
+  // new car registered within half a year: still age 0
+  const recent = P.estimate({ price: 40000, newPrice: 45000, isNew: true, firstReg: "2026-09", ps: 150 }, OPTS, params);
+  assert.equal(recent.a0, 0);
+  assert.deepEqual(codes(recent), []);
+  // new car with 5'000 km
+  const driven = P.estimate({ price: 40000, newPrice: 45000, isNew: true, km: 5000, ps: 150 }, OPTS, params);
+  assert.deepEqual(plain(driven.warnings), [{ code: "newButKm", field: "km", level: "fix", text: "Als neu markiert, aber über 1'000 km – bitte Zustand prüfen." }]);
+  assert.equal(driven.k0, 5000);
+  assert.equal(driven.a0, 0);
+  // neither first registration nor km
+  const none = P.estimate(usedCar({ firstReg: "", km: null }), OPTS, params);
+  assert.deepEqual(codes(none), ["ageKmMissing"]);
+  assert.equal(none.warnings[0].text, "Erstzulassung und Kilometerstand fehlen – Schätzung unzuverlässig.");
+  assert.equal(none.a0, 0);
+  assert.equal(none.k0, 0);
+  // a different typical mileage changes the estimate
+  assert.equal(P.estimate(usedCar({ firstReg: "", km: 81000 }), OPTS, withParams({ kmPerYearTypical: 20000 })).a0, 4.05);
+});
+
+test("ageYears reads the usual first-registration formats and gives null for invalid input", () => {
+  // 15.07.2021 -> 08.12.2026 = 1'972 days / 365.25 = 5.399 years
+  const a = P.ageYears("2021-07", START);
+  assert.ok(Math.abs(a - 1972 / 365.25) < 1e-12);
+  for (const s of ["2021-07-31", "07.2021", "7.2021", "07/2021", "15.07.2021", " 2021-07 ", "2021", 2021]) assert.equal(P.ageYears(s, START), a, String(s));
+  for (const bad of ["", "2021-13", "13.2021", "00.2021", "2021-02-30", "abc", null, undefined, 2021.5, {}, []]) assert.equal(P.ageYears(bad, START), null, String(bad));
+  assert.equal(P.ageYears("2021-07", ""), null);
+  assert.equal(P.ageYears("2021-07", "2026-02-31"), null);
+  assert.equal(P.ageYears("2027-01", START), 0);
+  const r = P.estimate(usedCar({ firstReg: "7/2021" }), OPTS);
+  assert.equal(r.vehicle.firstReg, "2021-07");
+  assert.equal(r.a0, 5.4);
+});
+
+test("new price: estimated and rounded when missing, capped for old cars, implausible ones ignored", () => {
+  const est = P.estimate(usedCar({ newPrice: null }), OPTS);
+  assert.equal(est.newPriceEstimated, true);
+  assert.equal(est.newPriceUsed % 100, 0);
+  // listing price / residual share at the car's age and km, to CHF 100
+  const share = Math.exp(P.lnResidual(P.ageYears("2024-12", START), 30000, false));
+  assert.equal(est.newPriceUsed, Math.round(50000 / share / 100) * 100);
+  assert.deepEqual(plain(est.warnings), [{ code: "newPriceEstimated", field: "newPrice", level: "info", text: "Neupreis geschätzt." }]);
+
+  // 1990 car: age and km are capped (8 years, 150'000 km), the factor at most 4
+  const old = P.estimate(usedCar({ price: 12000, firstReg: "1990-05", km: null, newPrice: null }), OPTS);
+  assert.ok(old.newPriceUsed <= 4 * 12000 && old.newPriceUsed > 12000);
+  assert.ok(codes(old).includes("newPriceRough") && !codes(old).includes("newPriceEstimated"));
+  assert.equal(old.warnings.find((w) => w.code === "newPriceRough").text, "Neupreis bitte eintragen – die Schätzung ist hier unsicher.");
+  const capped = P.estimate(usedCar({ price: 12000, firstReg: "1990-05", newPrice: null }), OPTS, withParams({ newPriceEstimate: { maxFactor: 1.5 } }));
+  assert.equal(capped.newPriceUsed, 18000);
+  assert.equal(capped.newPriceFactor, 1.5);
+
+  // a given new price must be at least 90 % of a used car's price ...
+  const low = P.estimate(usedCar({ newPrice: 44999 }), OPTS);
+  assert.equal(low.newPriceEstimated, true);
+  assert.equal(low.newPriceUsed, est.newPriceUsed);
+  assert.deepEqual(plain(low.warnings), [{ code: "newPriceImplausible", field: "newPrice", level: "fix", text: "Neupreis unplausibel – bitte prüfen. Gerechnet mit Schätzung." }]);
+  assert.equal(P.estimate(usedCar({ newPrice: 45000 }), OPTS).newPriceUsed, 45000);
+  assert.ok(codes(P.estimate(usedCar({ newPrice: 2500000 }), OPTS)).includes("newPriceImplausible"));
+  // ... and 70 % for a new car
+  const newCar = { price: 50000, isNew: true, ps: 150 };
+  assert.equal(P.estimate({ ...newCar, newPrice: 35000 }, OPTS).newPriceUsed, 35000);
+  assert.ok(codes(P.estimate({ ...newCar, newPrice: 34999 }, OPTS)).includes("newPriceImplausible"));
+  // the new price drives insurance and maintenance
+  assert.ok(row(P.estimate(usedCar({ newPrice: 90000 }), OPTS), 12).insMonth > row(P.estimate(usedCar(), OPTS), 12).insMonth);
+});
+
+test("VAT: invalid rates fall back to 8.1 %, listing prices excl. VAT are converted", () => {
+  for (const vatRate of [undefined, 0, NaN, -2, 31, "abc", null]) {
+    const r = P.estimate(usedCar(), { ...OPTS, vatRate });
+    assert.equal(r.vatRate, 8.1, String(vatRate));
+    assert.deepEqual(plain(r.warnings.find((w) => w.code === "vatFallback")), { code: "vatFallback", field: "", level: "fix", text: "MwSt-Satz fehlt – mit 8.1 % gerechnet." });
+    assert.deepEqual(plain(r.rows), plain(P.estimate(usedCar(), OPTS).rows));
+  }
+  const other = P.estimate(usedCar(), { ...OPTS, vatRate: 7.7 });
+  assert.equal(other.vatRate, 7.7);
+  assert.ok(!codes(other).includes("vatFallback"));
+  for (const x of other.rows) {
+    assert.equal(x.pIncl, M.vatIncl(x.pExcl, 7.7));
+    assert.equal(x.dIncl, M.vatIncl(x.dExcl, 7.7));
+  }
+  assert.equal(P.estimate(usedCar(), { ...OPTS, vatRate: "8.1" }).vatRate, 8.1);
+
+  const excl = P.estimate(usedCar({ price: 40000, priceVatExcl: true }), OPTS);
+  assert.equal(excl.priceGross, 43240); // 40'000 × 1.081
+  assert.equal(row(excl, 12).startNet, 40000);
+  assert.deepEqual(plain(excl.warnings), [{ code: "priceVatExcl", field: "price", level: "info", text: "Preis im Inserat exkl. MwSt – auf inkl. umgerechnet." }]);
+  // the same as typing the gross price
+  assert.deepEqual(plain(excl.rows), plain(P.estimate(usedCar({ price: 43240 }), OPTS).rows));
+});
+
+test("dealer wish: exact D on its term, the same factor on all other terms", () => {
+  const before = P.estimate(usedCar(), OPTS);
+  const proposed = row(before, 12).dIncl;
+  const wish = Math.round(proposed * 1.1);
+  const factor = wish / proposed;
+  const after = P.estimate(usedCar(), { ...OPTS, dealerRequest: { term: 12, dIncl: wish } });
+  const x12 = row(after, 12);
+  assert.equal(x12.dIncl, wish);
+  assert.equal(x12.dExcl, P.round2(wish / 1.081));
+  assert.equal(x12.dInclProposed, proposed);
+  assert.equal(P.round2(sum(x12.partsChf)), x12.dExcl);
+  assert.equal(P.round2(sum(x12.parts)), x12.dExcl);
+  assert.ok(Math.abs(after.dealerFactor - factor) < 1e-6);
+  assert.equal(after.dealerAdjustPct, Math.round((factor - 1) * 1000) / 10);
+  assert.deepEqual(plain(after.warnings.find((w) => w.code === "dealerAdjusted")), {
+    code: "dealerAdjusted",
+    field: "",
+    level: "info",
+    text: `Händlervergütung angepasst: +${after.dealerAdjustPct} % auf alle Laufzeiten.`,
+  });
+  for (const x of after.rows) {
+    const b = row(before, x.term);
+    assert.equal(x.dInclProposed, b.dIncl, `proposal T ${x.term}`);
+    assert.ok(x.pIncl > b.pIncl && x.marginPct >= x.targetPct - 0.01, `P T ${x.term}`);
+    if (x.term === 12) continue;
+    // the costs without adjustment times the factor, rounded up to whole francs
+    const costs = sum(b.parts);
+    assert.ok(Math.abs(x.dExcl - Math.ceil(costs * factor)) <= 1, `D T ${x.term}`);
+    assert.ok(Math.abs(x.parts.adjust - costs * (factor - 1)) < 0.05, `adjust T ${x.term}`);
+    assert.equal(x.dIncl, M.vatIncl(x.dExcl, 8.1));
+    assert.equal(sum(x.partsChf), x.dExcl);
+  }
+  // Swiss number strings work too
+  assert.equal(row(P.estimate(usedCar(), { ...OPTS, dealerRequest: { term: "12", dIncl: `${wish}.–` } }), 12).dIncl, wish);
+
+  // a dealer factor (from another km package) wins over the wish
+  const forced = P.estimate(usedCar(), { ...OPTS, dealerRequest: { term: 12, dIncl: wish }, dealerFactor: 0.9 });
+  assert.equal(forced.dealerFactor, 0.9);
+  assert.equal(forced.dealerAdjustPct, -10);
+  assert.equal(forced.warnings.find((w) => w.code === "dealerAdjusted").text, "Händlervergütung angepasst: -10 % auf alle Laufzeiten.");
+  for (const x of forced.rows) {
+    const b = row(before, x.term);
+    assert.ok(Math.abs(x.dExcl - Math.ceil(sum(b.parts) * 0.9)) <= 1, `forced T ${x.term}`);
+    assert.equal(x.dIncl, M.vatIncl(x.dExcl, 8.1));
+    assert.ok(x.dIncl < b.dIncl);
+  }
+
+  // invalid wishes and factors are ignored
+  // (a wish equal to the proposal is no adjustment either)
+  const wishes = [{ term: 7, dIncl: wish }, { term: 12, dIncl: 0 }, { term: 12, dIncl: -50 }, { term: 12, dIncl: "abc" }, { term: 12 }, "12:900", null, { term: 12, dIncl: proposed }];
+  for (const dealerRequest of wishes) {
+    const r = P.estimate(usedCar(), { ...OPTS, dealerRequest });
+    assert.equal(r.dealerFactor, 1, JSON.stringify(dealerRequest));
+    assert.equal(r.dealerAdjustPct, 0);
+    assert.ok(!codes(r).includes("dealerAdjusted"));
+    assert.deepEqual(plain(r.rows), plain(before.rows));
+  }
+  for (const dealerFactor of [0.2, 3, "x", NaN, 1]) {
+    const r = P.estimate(usedCar(), { ...OPTS, dealerFactor });
+    assert.equal(r.dealerFactor, 1);
+    assert.deepEqual(plain(r.rows), plain(before.rows));
+  }
+});
+
+test("garbage input never throws and never gives NaN, Infinity or -0", () => {
+  const messy = { title: " Testmarke Kombi ", firstReg: "07.2021", km: "77'100", price: "CHF 64'900.–", newPrice: "", ps: "476", fuel: "Elektro" };
+  const r = P.estimate(messy, { start: START, kmPerMonth: "1'750", vatRate: undefined, terms: [0, 1.5, 200] }, withParams({ roundTo: 0, margins: [] }));
+  assertClean(r);
+  assert.equal(r.ok, true);
+  assert.deepEqual(plain(r.vehicle), {
+    title: "Testmarke Kombi",
+    isNew: false,
+    firstReg: "2021-07",
+    km: 77100,
+    ps: 476,
+    fuel: "electric",
+    price: 64900,
+    newPrice: null,
+    priceVatExcl: false,
+    url: "",
+  });
+  assert.equal(r.kmPerMonth, 1750);
+  assert.deepEqual(plain(r.rows.map((x) => x.term)), [1, 3, 6, 12, 18, 24, 36, 48]);
+  assert.ok(r.rows.every((x) => x.targetPct === 15));
+  // 5.4 years and 77'100 km on an electric car: new price factor above 2.5 -> rough estimate
+  assert.deepEqual(codes(r), ["vatFallback", "newPriceRough", "electric"]);
+  assert.equal(P.estimate({ price: "64’900", km: "77 100" }, OPTS).vehicle.km, 77100);
+  assert.equal(P.estimate({ price: "Fr. 64 900.-" }, OPTS).vehicle.price, 64900);
+
+  const throwing = new Proxy({}, {
+    get() { throw new Error("boom"); },
+    has() { throw new Error("boom"); },
+    ownKeys() { throw new Error("boom"); },
+    getOwnPropertyDescriptor() { throw new Error("boom"); },
+  });
+  const cases = [
+    [null, undefined, undefined],
+    [undefined, null, "garbage"],
+    [{ price: "64'900", firstReg: "2021-13", km: -5 }, { start: "", kmPerMonth: -5000 }, 42],
+    [{ price: 0, firstReg: "" }, {}, []],
+    [{ price: NaN, km: Infinity, ps: -1 }, { vatRate: NaN, terms: "x" }, { margins: "x", depreciation: null, roundTo: 0 }],
+    [{ price: 1e300, newPrice: 1e300 }, { kmPerMonth: 1e300 }, { insurance: { yearly: 1e300 } }],
+    [{ price: 50000 }, { terms: [], start: "2026-02-31" }, { margins: [{ term: 0, pct: 99 }], terms: [0, 1.5, 200] }],
+    [{ price: 800, isNew: "yes", firstReg: 2021.5 }, { dealerRequest: { term: 12, dIncl: 1e300 } }, { kmOptions: [], defaultKm: "x" }],
+    ["car", "options", "params"],
+    [[], [], []],
+    [throwing, throwing, throwing],
+  ];
+  for (const [car, options, params] of cases) {
+    let res;
+    assert.doesNotThrow(() => {
+      res = P.estimate(car, options, params);
+    });
+    assertClean(res);
+    assert.ok(Array.isArray(res.errors) && Array.isArray(res.warnings) && Array.isArray(res.rows));
+    assert.equal(res.ok, res.errors.length === 0 && res.rows.some((x) => !x.error));
+  }
+  assert.equal(P.estimate(throwing, OPTS).ok, false);
+
+  // no price: an error and no rows
+  const none = P.estimate(null, OPTS);
+  assert.equal(none.ok, false);
+  assert.deepEqual(plain(none.errors), ["Preis im Inserat fehlt – bitte eintragen."]);
+  assert.deepEqual(plain(none.rows), []);
+  assert.equal(P.estimate({ price: "64'900", firstReg: "2021-13", km: 50000 }, OPTS).vehicle.firstReg, "");
+  // a very low price is computed but flagged
+  const cheap = P.estimate(usedCar({ price: 800, newPrice: null }), OPTS);
+  assert.equal(cheap.ok, true);
+  assert.deepEqual(plain(cheap.warnings[0]), { code: "priceLow", field: "price", level: "fix", text: "Preis im Inserat sehr tief – bitte prüfen." });
+  // an unreachable target margin: errors on the rows, no prices
+  const greedy = P.estimate(usedCar(), OPTS, withParams({ margins: [{ term: 1, pct: 60 }], paymentFeePct: 60 }));
+  assert.equal(greedy.ok, false);
+  assert.deepEqual(plain(greedy.errors), []);
+  assert.ok(greedy.rows.every((x) => x.error === "Zielmarge zu hoch – so lässt sich kein Preis rechnen." && x.pIncl === null && x.marginPct === null && x.dIncl > 0));
+  // all other helpers stay calm too
+  assert.equal(P.ageYears(throwing, START), null);
+  assert.ok(Number.isFinite(P.lnResidual(NaN, "x", "y", throwing)));
+  assert.equal(P.targetMargin("x", throwing, NaN, throwing).pct, 15);
+  assert.equal(P.parsePackage(throwing).ok, false);
+  assert.equal(P.normalizeParams(throwing).example, true);
+});
+
+test("parsePackage reads a valid file and fills optional fields with defaults", () => {
+  const res = P.parsePackage(JSON.stringify(pkg()));
+  assert.equal(res.ok, true);
+  assert.equal(res.params.schema, "carify-preisschaetzung/1");
+  assert.equal(res.params.example, false);
+  assert.equal(res.params.label, "Testkalkulation");
+  assert.equal(res.params.importedAt, "");
+  // 1 fee + 3 margins + 3 cheap bonus + 7 curve + 1 interest + 3 maintenance + 2 taxes + 2 one-time + 2 insurance
+  assert.equal(res.count, 24);
+  assert.deepEqual(plain(res.params.margins), pkg().margins);
+  assert.deepEqual(plain(res.params.depreciation), { ...pkg().depreciation, evBase: 0 });
+  assert.equal(res.params.kmPerYearTypical, 15000);
+  assert.equal(res.params.depreciationCoveragePct, 100);
+  assert.deepEqual(plain(res.params.newPriceEstimate), { maxAge: 8, maxKm: 150000, maxFactor: 4 });
+  // optional fields are read when present; an object works as well as JSON text; label falls back
+  const data = { ...pkg(), depreciationCoveragePct: 80, kmOptions: [1000, 2000], defaultKm: 2000, terms: [12, 24], roundTo: 5, example: true };
+  delete data.label;
+  const res2 = P.parsePackage(data);
+  assert.equal(res2.ok, true);
+  assert.equal(res2.count, 29);
+  assert.equal(res2.params.label, "Importierte Kalkulation");
+  assert.equal(res2.params.example, false);
+  assert.deepEqual(plain([res2.params.depreciationCoveragePct, res2.params.kmOptions, res2.params.defaultKm, res2.params.terms, res2.params.roundTo]), [80, [1000, 2000], 2000, [12, 24], 5]);
+  assert.equal(P.parsePackage("﻿" + JSON.stringify(pkg())).ok, true);
+});
+
+test("parsePackage is strict: unknown, missing and out-of-range fields are errors", () => {
+  const check = (mutate, error) => {
+    const data = pkg();
+    mutate(data);
+    assert.deepEqual(plain(P.parsePackage(JSON.stringify(data))), { ok: false, error });
+  };
+  check((d) => Object.assign(d, { foo: 1, depreciation: { ...d.depreciation, bar: 2 } }), "Unbekannte Felder: depreciation.bar, foo"); // file order
+  check((d) => (d.margins[0].note = "x"), "Unbekannte Felder: margins[0].note");
+  check((d) => {
+    delete d.paymentFeePct;
+    delete d.taxes.perPs;
+  }, "Fehlende Felder: paymentFeePct, taxes.perPs");
+  check((d) => delete d.oneTime, "Fehlende Felder: oneTime.registration, oneTime.handover");
+  check((d) => delete d.margins[1].pct, "Fehlende Felder: margins[1].pct");
+  check((d) => d.margins.push({ term: 24, pct: 75 }), "Ungültiger Wert: margins[3].pct (erlaubt 0–60)");
+  check((d) => (d.maintenance.perKmRp = 0.0102), "Einheit prüfen: maintenance.perKmRp in Rappen pro km (0.2–30)");
+  check((d) => (d.maintenance.perKmRpPer10k = 0.004), "Einheit prüfen: maintenance.perKmRpPer10k in Rappen pro km je CHF 10'000 Neupreis (0.05–5)");
+  check((d) => (d.margins = [[1, 20]]), "Ungültiger Wert: margins[0] (erwartet {term, pct})");
+  check((d) => d.margins.push({ term: 12, pct: 10 }), "Ungültiger Wert: margins[3].term (Laufzeit 12 doppelt)");
+  check((d) => (d.margins = []), "Ungültiger Wert: margins (mindestens ein Eintrag)");
+  check((d) => (d.margins = { 12: 15 }), "Ungültiger Wert: margins (erwartet eine Liste [{term, pct}])");
+  check((d) => (d.margins[0].term = 1.5), "Ungültiger Wert: margins[0].term (erlaubt 1–120, ganze Zahl)");
+  check((d) => (d.schema = "carify-offerten/1"), "Das ist keine Kalkulations-Datei (carify-preisschaetzung/1).");
+  check((d) => delete d.schema, "Das ist keine Kalkulations-Datei (carify-preisschaetzung/1).");
+  check((d) => (d.schema = "carify-preisschaetzung/2"), "Andere Version der Kalkulations-Datei – erwartet wird carify-preisschaetzung/1.");
+  check((d) => (d.cheapBonus.basis = "list"), "Ungültiger Wert: cheapBonus.basis (erlaubt price oder newPrice)");
+  check((d) => (d.depreciation.kmScale = 0), "Ungültiger Wert: depreciation.kmScale (erlaubt 1'000–1'000'000)");
+  check((d) => (d.depreciation.base = 0.5), "Ungültiger Wert: depreciation.base (erlaubt -3 bis 0)");
+  check((d) => (d.depreciation.evBase = 1.5), "Ungültiger Wert: depreciation.evBase (erlaubt -1 bis 1)");
+  check((d) => (d.paymentFeePct = "2.5"), "Ungültiger Wert: paymentFeePct (erlaubt 0–60)");
+  check((d) => (d.insurance.pctOfNewPrice = 25), "Ungültiger Wert: insurance.pctOfNewPrice (erlaubt 0–20)");
+  check((d) => (d.newPriceEstimate = { maxFactor: 12 }), "Ungültiger Wert: newPriceEstimate.maxFactor (erlaubt 1.2–10)");
+  check((d) => (d.roundTo = 2), "Ungültiger Wert: roundTo (erlaubt 1, 5 oder 10)");
+  check((d) => (d.terms = [12, 12]), "Ungültiger Wert: terms[1] (doppelt)");
+  check((d) => Object.assign(d, { kmOptions: [1000, 2000], defaultKm: 1500 }), "Ungültiger Wert: defaultKm (muss in kmOptions vorkommen)");
+  check((d) => (d.insurance = 5), "Ungültiger Wert: insurance (erwartet ein Objekt)");
+  check((d) => (d.label = "x".repeat(81)), "Ungültiger Wert: label (Text bis 80 Zeichen)");
+  check((d) => Object.assign(d, { paymentFeePct: -1, interestPct: 61 }), "Ungültiger Wert: paymentFeePct (erlaubt 0–60); Ungültiger Wert: interestPct (erlaubt 0–60)");
+  assert.deepEqual(plain(P.parsePackage("{ not json")), { ok: false, error: "Datei nicht lesbar – das ist kein gültiges JSON." });
+  for (const junk of [null, undefined, 42, "[1,2]", "null", [pkg()]]) assert.equal(P.parsePackage(junk).ok, false);
+});
+
+test("toPackage and parsePackage round-trip; the export leaves out example and importedAt", () => {
+  const params = P.parsePackage(pkg()).params;
+  params.importedAt = "2026-12-08"; // the app sets this on import
+  assert.equal(P.normalizeParams(params).importedAt, "2026-12-08");
+  const file = P.toPackage(params);
+  assert.deepEqual(plain(Object.keys(file).slice(0, 2)), ["schema", "label"]);
+  assert.equal("example" in file, false);
+  assert.equal("importedAt" in file, false);
+  const back = P.parsePackage(JSON.stringify(file));
+  assert.equal(back.ok, true);
+  assert.deepEqual(plain(back.params), { ...plain(params), importedAt: "" });
+  assert.deepEqual(plain(P.toPackage(back.params)), plain(file));
+  // the example values export and import as well (then no longer as example)
+  const example = P.parsePackage(JSON.stringify(P.toPackage(P.DEFAULT_PARAMS)));
+  assert.equal(example.ok, true);
+  assert.deepEqual(plain(example.params), { ...plain(P.DEFAULT_PARAMS), example: false });
+});
+
+test("normalizeParams is tolerant: invalid fields fall back to their default, unknown keys are dropped", () => {
+  const d = plain(P.DEFAULT_PARAMS);
+  const n = P.normalizeParams({
+    label: ` ${"x".repeat(200)}`,
+    example: "true",
+    importedAt: "2026-13-01",
+    paymentFeePct: 75,
+    interestPct: "4.5",
+    margins: [{ term: 12, pct: 18 }, { term: 0, pct: 10 }, { term: 6, pct: 99 }, "x", [3, 20], { term: 3, pct: 20 }, { term: 12, pct: 19 }],
+    cheapBonus: { belowChf: -5, addPct: 2, basis: "listing" },
+    depreciation: { base: 0.2, year1: -0.2, kmScale: 0, evBase: -1.5, evPerYear: "abc" },
+    maintenance: { perKmRp: 31, perKmRpPer10k: 4 },
+    insurance: { pctOfNewPrice: 21 },
+    depreciationCoveragePct: 151,
+    kmPerYearTypical: 500,
+    newPriceEstimate: { maxAge: 31, maxKm: 200000, maxFactor: 1.1 },
+    kmOptions: [1000, 99, 1000, "2'000", 30000, 1.5],
+    defaultKm: 1600,
+    terms: [12, 0, 121, 6, 6],
+    roundTo: 0,
+    extra: { a: 1 },
+  });
+  assert.equal(n.schema, "carify-preisschaetzung/1");
+  assert.equal(n.label, "x".repeat(80));
+  assert.equal(n.example, false);
+  assert.equal(n.importedAt, "");
+  assert.equal(n.paymentFeePct, d.paymentFeePct);
+  assert.equal(n.interestPct, 4.5);
+  assert.deepEqual(plain(n.margins), [{ term: 3, pct: 20 }, { term: 12, pct: 19 }]);
+  assert.deepEqual(plain(n.cheapBonus), { ...d.cheapBonus, addPct: 2 });
+  assert.deepEqual(plain(n.depreciation), { ...d.depreciation, year1: -0.2 });
+  assert.deepEqual(plain(n.maintenance), { ...d.maintenance, perKmRpPer10k: 4 });
+  assert.equal(n.insurance.pctOfNewPrice, d.insurance.pctOfNewPrice);
+  assert.equal(n.depreciationCoveragePct, 100);
+  assert.equal(n.kmPerYearTypical, 15000);
+  assert.deepEqual(plain(n.newPriceEstimate), { maxAge: 8, maxKm: 200000, maxFactor: 4 });
+  assert.deepEqual(plain(n.kmOptions), [1000, 2000]);
+  assert.equal(n.defaultKm, 2000); // nearest option to 1'600
+  assert.deepEqual(plain(n.terms), [6, 12]);
+  assert.equal(n.roundTo, 1);
+  assert.equal("extra" in n, false);
+  // nothing usable: the example defaults, also flagged as example
+  for (const junk of [null, undefined, 42, "x", [1, 2]]) assert.deepEqual(plain(P.normalizeParams(junk)), d);
+  assert.equal(P.normalizeParams({}).example, false);
+  assert.equal(P.normalizeParams(P.DEFAULT_PARAMS).example, true);
+  assert.deepEqual(plain(P.normalizeParams(P.DEFAULT_PARAMS)), d);
+  assert.equal(P.normalizeParams({ importedAt: "2026-12-08", defaultKm: 2000 }).importedAt, "2026-12-08");
+  assert.equal(P.normalizeParams({ defaultKm: 2000 }).defaultKm, 2000);
+  assert.equal(P.normalizeParams({ margins: [] }).margins.length, 8);
+});
+
+test("normalizeParams and parsePackage ignore __proto__, constructor and prototype keys", () => {
+  const evil = '{"__proto__":{"polluted":1},"constructor":{"prototype":{"polluted":2}},"prototype":{"polluted":4},"depreciation":{"__proto__":{"polluted":3},"base":-0.2},"margins":[{"__proto__":{"pct":1},"term":3,"pct":12}]}';
+  const n = P.normalizeParams(JSON.parse(evil));
+  assert.equal({}.polluted, undefined);
+  assert.equal(Object.getPrototypeOf(n).polluted, undefined); // Object.prototype inside the vm
+  assert.equal(n.polluted, undefined);
+  assert.equal(n.depreciation.polluted, undefined);
+  assert.equal(Object.hasOwn(n, "constructor") || Object.hasOwn(n, "prototype") || Object.hasOwn(n, "__proto__"), false);
+  assert.equal(n.depreciation.base, -0.2);
+  assert.deepEqual(plain(n.margins), [{ term: 3, pct: 12 }]);
+  const file = JSON.stringify(pkg()).replace(/^\{/, '{"__proto__":{"polluted":5},');
+  assert.deepEqual(plain(P.parsePackage(file)), { ok: false, error: "Unbekannte Felder: __proto__" });
+  assert.equal({}.polluted, undefined);
+  assert.equal(Object.getPrototypeOf(P.defaultParams()).polluted, undefined);
+});
+
+test("DEFAULT_PARAMS are frozen public example values; defaultParams() is a fresh copy", () => {
+  const d = P.DEFAULT_PARAMS;
+  assert.equal(P.SCHEMA, "carify-preisschaetzung/1");
+  assert.deepEqual(plain(d), {
+    schema: "carify-preisschaetzung/1",
+    label: "Beispielwerte",
+    example: true,
+    importedAt: "",
+    paymentFeePct: 2,
+    margins: [1, 3, 6, 12, 18, 24, 36, 48].map((term) => ({ term, pct: 15 })),
+    cheapBonus: { belowChf: 40000, addPct: 0, basis: "price" },
+    depreciation: { base: -0.15, year1: -0.15, year2: -0.08, later: -0.05, kmFactor: -0.3, kmScale: 50000, evPerYear: -0.04, evBase: 0 },
+    interestPct: 3.5,
+    maintenance: { monthly: 30, perKmRp: 1.5, perKmRpPer10k: 0.5 },
+    taxes: { yearly: 300, perPs: 0.5 },
+    oneTime: { registration: 150, handover: 250 },
+    dealerMarkupPct: 0,
+    insurance: { yearly: 1200, pctOfNewPrice: 2 },
+    depreciationCoveragePct: 100,
+    kmPerYearTypical: 15000,
+    newPriceEstimate: { maxAge: 8, maxKm: 150000, maxFactor: 4 },
+    kmOptions: [500, 750, 1000, 1250, 1500, 1750, 2000, 2500, 3000, 3500, 4000, 5000],
+    defaultKm: 1750,
+    terms: [1, 3, 6, 12, 18, 24, 36, 48],
+    roundTo: 1,
+  });
+  for (const part of [d, d.margins, d.margins[0], d.cheapBonus, d.depreciation, d.newPriceEstimate, d.kmOptions, d.terms]) assert.ok(Object.isFrozen(part));
+  assert.throws(() => {
+    d.paymentFeePct = 9;
+  });
+  assert.throws(() => {
+    d.margins[0].pct = 9;
+  });
+  const copy = P.defaultParams();
+  assert.ok(!Object.isFrozen(copy) && !Object.isFrozen(copy.margins[0]));
+  copy.margins[0].pct = 99;
+  copy.depreciation.base = -1;
+  assert.equal(P.defaultParams().margins[0].pct, 15);
+  assert.equal(P.DEFAULT_PARAMS.depreciation.base, -0.15);
+  assert.notEqual(P.defaultParams(), P.defaultParams());
+});
