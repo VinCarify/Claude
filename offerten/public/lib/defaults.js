@@ -3,7 +3,8 @@
 // The repository is public: no company data lives here (no address, no prices, no references,
 // none of CARIFY's own contract or offer wording). Everything below is generic copy written for
 // this app. The real CARIFY settings and texts are imported once per browser from a private JSON
-// file (Einstellungen → Importieren).
+// file (Einstellungen → Importieren). Likewise the Preisschätzung ("pricing") starts with the public
+// example values of lib/pricing.js until the private calculation file is imported.
 
 "use strict";
 
@@ -538,6 +539,9 @@ globalThis.CarifyDefaults = (function () {
         badges: [],
       },
       catalog: [],
+      // Preisschätzung: example values ({ example: true, label: "Beispielwerte", … }). lib/pricing.js
+      // loads before this file; read here on every call, so each settings object gets its own copy.
+      pricing: globalThis.CarifyPricing.defaultParams(),
       // fresh copies: settings get edited in place and must never change the built-in defaults
       texts: JSON.parse(JSON.stringify({ de: TEXTS_DE, fr: TEXTS_FR, en: TEXTS_EN })),
     };

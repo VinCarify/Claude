@@ -56,6 +56,9 @@ globalThis.CarifyPricing = (function () {
   const COEF = [-3, 0];
   const TERMS = [1, 120]; // months
   const KMS = [100, 20000]; // km per month
+  // Dealer adjustment factor (dealer wish ÷ proposal). A wish is only applied within this range, so
+  // result.dealerFactor can always be carried over to other km packages via options.dealerFactor.
+  const FACTOR = [0.1, 10];
   const DEFAULT_VAT = 8.1;
   const MAX_PRICE = 1e9; // larger amounts are typos, not cars (and would break the maths)
   const MAX_KM = 1e7;
@@ -65,7 +68,8 @@ globalThis.CarifyPricing = (function () {
   const DAY_MS = 86400000;
 
   // Every parameter in file order: path, required in an import file, allowed range. The two per-km
-  // tariffs have a stricter range for imports (unit check: Rappen, not CHF).
+  // tariffs are 0 or within their unit range (Rappen, not CHF: 0.015 would be CHF per km), in saved
+  // settings and in import files alike, so every export can be imported again.
   const FIELDS = [
     { path: "paymentFeePct", req: true, range: PCT },
     { path: "margins", req: true, kind: "margins" },
@@ -146,6 +150,7 @@ globalThis.CarifyPricing = (function () {
     cheapBonus: ["info", "price", (v) => `Mindestmarge +${fmt(v.pct)} %-Punkte (unter CHF ${fmt(v.below)}).`],
     cheapBonusEstimated: ["info", "newPrice", "Margen-Zuschlag beruht auf geschätztem Neupreis."],
     dealerAdjusted: ["info", "", (v) => `Händlervergütung angepasst: ${v.pct < 0 ? "-" : "+"}${fmt(Math.abs(v.pct))} % auf alle Laufzeiten.`],
+    dealerRequestIgnored: ["fix", "", "Händler-Wunsch nicht übernommen – Betrag bitte prüfen."],
   };
 
   // ---------------------------------------------------------------------------
@@ -185,6 +190,10 @@ globalThis.CarifyPricing = (function () {
     const [int, dec] = String(Math.abs(round2(n))).split(".");
     return (n < 0 ? "-" : "") + int.replace(/\B(?=(\d{3})+(?!\d))/g, "'") + (dec ? `.${dec}` : "");
   }
+
+  // A number allowed for a parameter: within its range; a per-km tariff is 0 or within its unit range.
+  const fits = (field, n) =>
+    n >= field.range[0] && n <= field.range[1] && (!field.unit || n === 0 || (n >= field.unit[0] && n <= field.unit[1]));
 
   const rangeText = (r) => (r[0] < 0 ? `${fmt(r[0])} bis ${fmt(r[1])}` : `${fmt(r[0])}–${fmt(r[1])}`);
   const orText = (list) => `${list.slice(0, -1).join(", ")} oder ${list[list.length - 1]}`;
@@ -235,16 +244,30 @@ globalThis.CarifyPricing = (function () {
     return best;
   }
 
-  // Labels are shown in the UI: one line, at most 80 characters.
+  // Labels are shown in the UI: one line, at most 80 characters. Control characters and whitespace
+  // collapse to one space, a lone surrogate becomes U+FFFD and an emoji at the cut is dropped whole,
+  // so the label is well-formed text that stays the same through export and import.
   function cleanLabel(value) {
     if (typeof value !== "string") return "";
-    return value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+    let s = value
+      .replace(/\p{Cs}/gu, "\ufffd")
+      .replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (s.length > 80) s = s.slice(0, /[\ud800-\udbff]/.test(s[79]) ? 79 : 80);
+    return s.trim();
   }
 
-  // "" or an https link (no spaces, no user info, at most 2000 characters), as in CarifyListing.
+  // "" or an https link: at most 2000 characters; no whitespace, backslash, control character (C0, C1),
+  // format, invisible or bidi character (Unicode Cf and Default_Ignorable_Code_Point) or lone surrogate;
+  // the host is [a-z0-9.-] with an optional port, so there is no user info. The scheme is written in
+  // lower case. The same rule as CarifyListing.safeUrl (copied: this file has no dependencies).
+  const URL_UNSAFE = /[\s\\\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u;
+
   function safeUrl(value) {
-    const s = typeof value === "string" ? value.trim() : "";
-    if (s.length > 2000 || /[\s\u0000-\u001f\u007f\\]/.test(s)) return "";
+    if (typeof value !== "string") return "";
+    const s = value.trim();
+    if (s.length > 2000 || URL_UNSAFE.test(s)) return "";
     return /^https:\/\/[a-z0-9.-]{1,253}(?::\d{1,5})?(?:[/?#]|$)/i.test(s) ? "https://" + s.slice(8) : "";
   }
 
@@ -345,7 +368,7 @@ globalThis.CarifyPricing = (function () {
         if (field.values.includes(v)) setPath(out, field.path, v);
       } else {
         const n = num(value);
-        if (n !== null && n >= field.range[0] && n <= field.range[1]) setPath(out, field.path, n);
+        if (n !== null && fits(field, n)) setPath(out, field.path, n);
       }
     }
     const wanted = num(own(input, "defaultKm"));
@@ -466,11 +489,11 @@ globalThis.CarifyPricing = (function () {
         const kms = own(data, "kmOptions") === undefined ? DEFAULT_PARAMS.kmOptions : own(data, "kmOptions");
         if (!Number.isInteger(value) || !Array.isArray(kms) || !kms.includes(value)) bad("defaultKm", "muss in kmOptions vorkommen");
       } else {
-        const range = field.unit || field.range;
         const isNum = typeof value === "number" && Number.isFinite(value);
-        if (isNum && value >= range[0] && value <= range[1]) continue;
-        if (isNum && field.unit) problems.push(`Einheit prüfen: ${field.path} ${field.unitText} (${rangeText(range)})`);
-        else bad(field.path, `erlaubt ${rangeText(range)}`);
+        if (isNum && fits(field, value)) continue;
+        // A per-km tariff outside its unit range is most likely in CHF instead of Rappen.
+        if (isNum && field.unit) problems.push(`Einheit prüfen: ${field.path} ${field.unitText} (${rangeText(field.unit)})`);
+        else bad(field.path, `erlaubt ${field.unit ? `0 oder ${rangeText(field.unit)}` : rangeText(field.range)}`);
       }
     }
     return problems;
@@ -605,7 +628,7 @@ globalThis.CarifyPricing = (function () {
       startMs: dayOf(start),
       vatRate: vat !== null && vat > 0 && vat <= 30 ? vat : DEFAULT_VAT,
       vatFallback: !(vat !== null && vat > 0 && vat <= 30),
-      dealerFactor: factor !== null && factor >= 0.5 && factor <= 2 ? factor : null,
+      dealerFactor: factor !== null && factor >= FACTOR[0] && factor <= FACTOR[1] ? factor : null,
       requestTerm: num(own(request, "term")),
       requestDIncl: num(own(request, "dIncl")),
     };
@@ -771,16 +794,22 @@ globalThis.CarifyPricing = (function () {
     });
 
     // Dealer adjustment: a factor (other km packages) wins over a wish for one term (exact there).
-    // A wish that rounds to 0 is no wish; a wish equal to the proposal changes nothing.
+    // A wish equal to the proposal changes nothing. A wish whose factor (as reported, round6) lies
+    // outside 0.1–10 – also 0, a negative amount or more than CHF 10'000'000 – is not applied and
+    // gets a warning instead, so every applied factor can be carried over to other km packages.
     let factor = 1;
     let requestTerm = null;
+    let requestIgnored = false;
     const wish = opt.requestDIncl === null ? null : round2(opt.requestDIncl);
     if (opt.dealerFactor !== null) factor = opt.dealerFactor;
     else {
       const asked = base.find((b) => b.term === opt.requestTerm);
-      if (asked && wish > 0 && wish <= MONEY[1] && asked.dInclProposed > 0 && wish !== asked.dInclProposed) {
-        requestTerm = asked.term;
-        factor = wish / asked.dInclProposed;
+      if (asked && wish !== null && wish !== asked.dInclProposed) {
+        const wanted = wish / asked.dInclProposed;
+        if (wish > 0 && wish <= MONEY[1] && round6(wanted) >= FACTOR[0] && round6(wanted) <= FACTOR[1]) {
+          requestTerm = asked.term;
+          factor = wanted;
+        } else requestIgnored = true;
       }
     }
 
@@ -856,6 +885,7 @@ globalThis.CarifyPricing = (function () {
       result.dealerAdjustPct = round1((factor - 1) * 100);
       warn("dealerAdjusted", { pct: result.dealerAdjustPct });
     }
+    if (requestIgnored) warn("dealerRequestIgnored");
     result.ok = result.errors.length === 0 && result.rows.some((row) => !row.error);
     return result;
   }

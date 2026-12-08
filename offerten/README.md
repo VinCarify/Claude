@@ -16,6 +16,7 @@ Sprachen: Deutsch, Français, English.
 
 1. **Einstellungen importieren** (einmal pro Browser): Firmenadresse, Team, Texte, Logo, Fahrzeugkatalog.
    Die Datei liegt intern (z. B. Google Drive), **nie im Repo**. Ohne Import arbeitet die App mit neutralen Platzhaltertexten.
+   Für die [Preisschätzung](#preisschätzung) kommt die Kalkulations-Datei dazu.
 2. **Neu → Offerte**: Kunde, Fahrzeuge (aus dem Katalog oder neu), Preise erfassen. Preise lassen sich aus
    Excel/Google Sheets in die Preistabelle einfügen. Die Checkliste oben zeigt, was noch fehlt.
 3. **PDF erstellen** → im Druckdialog «Als PDF speichern». Der Dateiname ist schon gesetzt
@@ -35,6 +36,62 @@ Gut zu wissen:
 - **Preise inkl. MwSt** = exkl. × 1.081, auf ganze Franken aufgerundet (keine Kommazahlen). Im Vertrag rechnet Umschalten exkl. ↔ inkl. alle Beträge um; Mehrkilometer (CHF/km) bleiben auf den Rappen genau.
 - **Versicherungs-Upgrade «beim Fahrzeug»** steht unter dem Modell (bei unterschiedlichen Beträgen je Laufzeit).
 - **Vertrag mit mehreren Modellen**: kompakte Tabelle; passt er nicht auf eine Seite, setzt die App Schrift und Abstände automatisch enger.
+
+## Preisschätzung
+
+Knopf **Preisschätzung** oben neben «＋ Neu»: Inserat rein – Händlervergütung und Kundenpreis raus. Für ein Auto aus einem
+Inserat (AutoScout24, Autolina) schätzt die App pro Laufzeit die **Händlervergütung** (deckt Wertverlust, Zins,
+Unterhalt, Steuern und Einlösung des Händlers) und den **Kundenpreis**. Mit «In Offerte übernehmen» landet das Auto
+samt Preisen in einer neuen oder der offenen Offerte. Es sind Richtwerte: Händlervergütung vor dem Versand mit dem
+Händler klären.
+
+So kommt das Inserat in die App:
+
+1. **Text einfügen**: auf dem Inserat Ctrl+A, Ctrl+C (Mac: ⌘), in der App bei «Inserat einfügen» Ctrl+V. Die App liest
+   Preis, Erstzulassung, km, PS, Treibstoff, Getriebe und Neupreis heraus. Der eingefügte Text wird nicht gespeichert.
+2. **Lesezeichen-Knopf** «CARIFY Preis»: einmal in die Lesezeichenleiste ziehen, dann auf dem Inserat anklicken – die
+   Schätzung öffnet sich schon ausgefüllt in einem neuen Tab. Nur am Computer und nur mit der Online-Version (https).
+3. **Link**: wird beim Fahrzeug gespeichert und in die Offerte übernommen; Marke und Modell liest die App wenn möglich
+   aus dem Link. Den Rest füllst du von Hand aus, z. B. am Handy.
+
+**Warum holt die App das Inserat nicht selbst?** AutoScout24 und Autolina sperren automatische Abrufe von Servern, und
+die App ruft absichtlich keine fremden Seiten ab (kein Server, CSP `connect-src 'self'`). Darum werden die Daten im
+eigenen Browser gelesen: Der Lesezeichen-Knopf sammelt auf der Inseratsseite die Fahrzeugangaben und öffnet die App mit
+diesen Daten im URL-Hash (`#preis=…`). Der Hash geht nie an einen Server – die App liest ihn, prüft jeden Wert und
+entfernt ihn sofort aus der Adresszeile.
+
+**So wird gerechnet** (pro Monat und Laufzeit, Details in `public/lib/pricing.js`):
+
+- **Wertverlust**: Restwert-Kurve aus Marktdaten nach Alter, Kilometerstand und Antrieb (Elektro verliert schneller) –
+  Wert heute minus Wert am Laufzeitende, × Abdeckung in %.
+- **Zins** auf den Ø-Fahrzeugwert während der Laufzeit.
+- **Unterhalt**: Fixbetrag pro Monat + Rappen pro km (bei teureren Autos mehr).
+- **Steuern & Vignette** pro Jahr, plus Anteil pro PS.
+- **Einlösung & Übergabe**: einmalig, auf die Laufzeit verteilt. Die Summe (optional + Händler-Zuschlag) ist die
+  Händlervergütung, aufgerundet auf ganze Franken.
+- **Versicherung** = Grundbetrag pro Jahr + % vom Neupreis. Fehlt der Neupreis, schätzt ihn die App aus Preis, Alter und km.
+- **Kundenpreis** über die Netto-Marge-Formel: so hoch, dass nach Händlervergütung, Versicherung, Zahlungsgebühren und
+  MwSt auf den CARIFY-Anteil mindestens die **Mindestmarge der Laufzeit** bleibt.
+- **Rundung**: Kundenpreis exkl. MwSt auf ganze Franken aufgerundet (wahlweise auf 5 oder 10 CHF), inkl. MwSt wie überall in der App.
+
+### Kalkulations-Datei
+
+Die echten Werte (Mindestmargen, Kostensätze, Versicherung, Restwert-Kurve) stehen in einer privaten JSON-Datei mit
+`"schema": "carify-preisschaetzung/1"`. Sie liegt intern wie die Einstellungs-Datei, **nie im Repo**.
+
+- **Import**: **Einstellungen → Preisschätzung → «Kalkulation importieren»** oder direkt in der Preisschätzung beim
+  Hinweis «Beispielwerte» auf **Werte importieren**. Ersetzt nur die Kalkulation; Team, Texte und Katalog bleiben.
+- Die Datei wird streng geprüft: Unbekannte oder fehlende Felder und Werte ausserhalb des erlaubten Bereichs meldet die
+  App mit Namen und übernimmt dann gar nichts. Nichts wird still korrigiert.
+- **«Kalkulation exportieren»** schreibt sie wieder als Datei (`carify-preisschaetzung-JJJJ-MM-TT.json`). Einzelne Werte
+  lassen sich unter Einstellungen → Preisschätzung anpassen; der Export der Einstellungen enthält die Kalkulation auch.
+- Aufbau wie `DEFAULT_PARAMS` in `public/lib/pricing.js` (kommentiert). Ein vollständiges Beispiel mit erfundenen
+  Zahlen: `test/fixtures/pricing.fake.json`.
+
+**Beispielwerte**: Ohne Import rechnet die App mit öffentlichen Beispielwerten – keine CARIFY-Zahlen. Dann zeigt die
+Preisschätzung den Hinweis «Beispielwerte – keine echten CARIFY-Zahlen», die Tabelle ist als BEISPIEL markiert, und
+«In Offerte übernehmen» sowie «Händler-Vorschlag kopieren» sind gesperrt, bis die Kalkulation importiert ist (oder die
+Werte unter Einstellungen als geprüft markiert sind).
 
 ## Lokal
 
@@ -60,8 +117,10 @@ Eigene Netlify-Site für diesen Ordner:
 Das Repo ist **öffentlich**. Darum:
 
 - Keine echten Kundendaten, Preise, Adressen, Vertragstexte oder Logos im Code. Tests nutzen nur
-  `test/fixtures/settings.fake.json` (fiktiv).
+  `test/fixtures/settings.fake.json` und `test/fixtures/pricing.fake.json` (fiktiv, erfundene Zahlen).
 - Firmendaten stehen in der Einstellungs-Datei (`carify-einstellungen*.json`, `*.local.json` sind in `.gitignore`).
+- Margen, Kostensätze und Versicherung der Preisschätzung kommen nur über die Kalkulations-Datei in den Browser;
+  im Code stehen nur Beispielwerte.
 - Die App sendet nichts ins Internet (CSP `default-src 'self'`, Schrift Inter lokal unter `public/fonts/`, SIL OFL).
 
 ## Einstellungs-Datei
@@ -75,6 +134,7 @@ JSON mit `"schema": "carify-offerten/1"`. Fehlende Felder werden mit Standardwer
 | `defaults` | KM-Pakete, Laufzeiten, MwSt-Satz, Gültigkeit, Mehrkilometer, Kündigungsfrist, Insurance-Packages, Package Types |
 | `branding` | `logo`, `coverImage`, `coverLayout` (`bottom` oder `page`), `chartImage`, `whyImage` (Data-URLs), `references[]`, `referenceLogos[]`, `badges[]` (optional mit `image`) |
 | `catalog[]` | Fahrzeuge mit Preismatrix (`kms`, `rows[{months, prices, insurance}]`) |
+| `pricing` | Kalkulation der Preisschätzung wie in der Kalkulations-Datei, dazu `example` (Beispielwerte ja/nein) und `importedAt`. Fehlt sie, gelten die Beispielwerte |
 | `texts.de/fr/en` | Alle Texte. Platzhalter `{{…}}`, `**fett**`, Leerzeile = Absatz, `• ` = Aufzählung |
 
 Alles lässt sich auch in der App unter **Einstellungen** bearbeiten und wieder exportieren.
@@ -88,8 +148,10 @@ Original-Grafiken (Deckblatt-Collage, Grafik «Kosten vs. Bindung», Fahrzeuggra
 | Datei | Aufgabe |
 | --- | --- |
 | `public/lib/format.js` | CHF-, Zahlen- und Datumsformat (de-CH, fr-CH) |
+| `public/lib/pricing.js` | Preisschätzung: Händlervergütung, Versicherung und Kundenpreis pro Laufzeit, Beispielwerte, Prüfung der Kalkulations-Datei |
 | `public/lib/defaults.js` | Neutrale Standard-Einstellungen und Texte |
-| `public/lib/model.js` | Datenmodell, abgeleitete Werte, Validierung, Dateiname, E-Mail-Text |
+| `public/lib/model.js` | Datenmodell, abgeleitete Werte, Validierung, Dateiname, E-Mail-Text, Import von Einstellungen, Design und Kalkulation |
+| `public/lib/listing.js` | Inserat lesen: eingefügter Text, Lesezeichen-Knopf (URL-Hash), Hinweise aus dem Link |
 | `public/lib/render.js` | A4-Seiten mit automatischem Seitenumbruch |
 | `public/document.css` | Dokument-Design (Bildschirm und Druck) |
 | `public/app.js`, `styles.css` | Editor, Vorschau, Dialoge |

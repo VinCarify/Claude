@@ -1,10 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { loadLib } from "./load.mjs";
 
-const ctx = loadLib("format.js", "defaults.js", "model.js");
+// Same order as index.html: the default settings carry the example values of pricing.js.
+const ctx = loadLib("format.js", "pricing.js", "defaults.js", "model.js");
 const M = ctx.CarifyModel;
 const D = ctx.CarifyDefaults;
+const P = ctx.CarifyPricing;
 // Objects from the vm context have other prototypes; compare plain copies.
 const plain = (v) => JSON.parse(JSON.stringify(v));
 const NB = "\u00a0";
@@ -36,6 +39,10 @@ function offerFixture(settings) {
   ];
   return doc;
 }
+
+// Calculation file for the Preisschätzung with invented values (schema carify-preisschaetzung/1).
+const PRICING_FILE = new URL("./fixtures/pricing.fake.json", import.meta.url);
+const pricingFixture = () => JSON.parse(readFileSync(PRICING_FILE, "utf8"));
 
 test("mergeSettings rejects files without schema and keeps defaults for missing keys", () => {
   assert.throws(() => M.mergeSettings({ foo: 1 }), /schema/);
@@ -453,4 +460,258 @@ test("design package only changes the branding and keeps team, catalog and texts
   assert.throws(() => M.mergeDesign(base, { schema: "carify-offerten/1", branding: {} }), /Design-Paket/);
   assert.equal(M.mergeSettings({ schema: "carify-offerten/1", branding: { coverLayout: "x" } }).branding.coverLayout, "bottom");
   assert.equal(M.designPackage(next).schema, "carify-offerten-design/1");
+});
+
+// ---------------------------------------------------------------------------
+// Preisschätzung: the calculation in the settings (invented values only)
+// ---------------------------------------------------------------------------
+
+test("pricing.fake.json is a complete calculation file with invented values", () => {
+  const text = readFileSync(PRICING_FILE, "utf8");
+  const parsed = P.parsePackage(JSON.parse(text));
+  assert.equal(parsed.ok, true, parsed.error);
+  assert.equal(parsed.count, 40); // every field is in the file: 32 values + 8 margin entries
+  assert.equal(parsed.params.label, "Testwerte (erfunden)");
+  assert.equal(parsed.params.example, false);
+  assert.equal(P.parsePackage(text).ok, true); // as file text, too
+  // Every amount and rate differs from the public example values (so tests can tell them apart);
+  // only the schema, the lists, the rounding, the basis and the neutral EV offset 0 are the same.
+  const leaves = (obj, at = "") =>
+    Object.entries(obj).flatMap(([key, v]) =>
+      v && typeof v === "object" && !Array.isArray(v) ? leaves(v, `${at}${key}.`) : [[`${at}${key}`, v]]);
+  const example = new Map(leaves(plain(P.toPackage(P.defaultParams()))));
+  const same = leaves(pricingFixture())
+    .filter(([path, v]) => JSON.stringify(v) === JSON.stringify(example.get(path)))
+    .map(([path]) => path);
+  assert.deepEqual(same, ["schema", "cheapBonus.basis", "depreciation.evBase", "kmOptions", "defaultKm", "terms", "roundTo"]);
+});
+
+test("settings start with the example calculation, a fresh copy each time", () => {
+  const s = D.settings();
+  assert.deepEqual(plain(s.pricing), plain(P.defaultParams()));
+  assert.equal(s.pricing.example, true);
+  assert.equal(s.pricing.label, "Beispielwerte");
+  s.pricing.margins[0].pct = 1;
+  s.pricing.terms.push(99);
+  assert.deepEqual(plain(D.settings().pricing), plain(P.DEFAULT_PARAMS));
+  // older settings files (no calculation) and unusable ones get the example values, marked as such
+  assert.deepEqual(plain(M.mergeSettings(null).pricing), plain(P.defaultParams()));
+  for (const pricing of [undefined, null, {}, "teuer", 5, true, [], [{ term: 12, pct: 19 }]]) {
+    const merged = M.mergeSettings({ schema: "carify-offerten/1", pricing });
+    assert.deepEqual(plain(merged.pricing), plain(P.defaultParams()), JSON.stringify(pricing));
+  }
+});
+
+test("mergeSettings keeps valid calculation values and puts the example value back for junk", () => {
+  const ex = P.defaultParams();
+  const p = M.mergeSettings({
+    schema: "carify-offerten/1",
+    pricing: {
+      schema: "carify-preisschaetzung/9",
+      label: "  Testwerte\n(erfunden)  ",
+      example: false,
+      importedAt: "2026-11-30",
+      paymentFeePct: 2.7,
+      interestPct: "viel",
+      margins: [{ term: 12, pct: 19 }, { term: 1, pct: 31 }, { term: "x", pct: 5 }, { term: 24, pct: 99 }, null, { term: 12, pct: 18 }],
+      cheapBonus: { belowChf: 30000, addPct: 2, basis: "newPrice" },
+      depreciation: { base: -0.2, year1: 5, kmScale: -1, evPerYear: null },
+      maintenance: "teuer",
+      taxes: { yearly: 333, perPs: -1 },
+      kmOptions: [1750, "abc", 500, 500, 99999],
+      terms: "1, 3",
+      defaultKm: 600,
+      roundTo: 7,
+      unknown: 1,
+    },
+  }).pricing;
+  assert.deepEqual(Object.keys(p), Object.keys(ex)); // exactly the shape of the example values
+  assert.equal(p.schema, "carify-preisschaetzung/1");
+  assert.equal(p.label, "Testwerte (erfunden)"); // one clean line
+  assert.equal(p.example, false);
+  assert.equal(p.importedAt, "2026-11-30");
+  assert.equal(p.paymentFeePct, 2.7);
+  assert.equal(p.interestPct, ex.interestPct);
+  // invalid entries dropped, one per term (the last one wins), sorted by term
+  assert.deepEqual(plain(p.margins), [{ term: 1, pct: 31 }, { term: 12, pct: 18 }]);
+  assert.deepEqual(plain(p.cheapBonus), { belowChf: 30000, addPct: 2, basis: "newPrice" });
+  assert.deepEqual(plain(p.depreciation), { ...plain(ex.depreciation), base: -0.2 });
+  assert.deepEqual(plain(p.maintenance), plain(ex.maintenance));
+  assert.deepEqual(plain(p.taxes), { yearly: 333, perPs: ex.taxes.perPs });
+  assert.deepEqual(plain(p.kmOptions), [500, 1750]);
+  assert.equal(p.defaultKm, 500); // the km option nearest to 600
+  assert.deepEqual(plain(p.terms), plain(ex.terms));
+  assert.equal(p.roundTo, 1);
+  // a damaged flag or date never makes example values look checked or imported
+  const t = M.mergeSettings({ schema: "carify-offerten/1", pricing: { example: "false", importedAt: "2026-02-31", label: " " } }).pricing;
+  assert.equal(t.example, true);
+  assert.equal(t.importedAt, "");
+  assert.equal(t.label, "Beispielwerte");
+});
+
+test("mergeSettings ignores __proto__ and constructor keys in the calculation", () => {
+  const evil = JSON.parse(
+    '{"schema":"carify-offerten/1","pricing":{"__proto__":{"polluted":1},"constructor":{"prototype":{"polluted":2}},"prototype":{"polluted":3},' +
+      '"cheapBonus":{"__proto__":{"polluted":4},"addPct":2},"margins":[{"term":6,"pct":20,"__proto__":{"polluted":5}}],"label":"Testwerte"}}',
+  );
+  const p = M.mergeSettings(evil).pricing;
+  assert.equal(({}).polluted, undefined);
+  assert.equal(D.settings().polluted, undefined); // an object made inside the vm
+  assert.equal(p.polluted, undefined);
+  assert.equal(p.cheapBonus.polluted, undefined);
+  assert.equal(Object.hasOwn(p, "constructor"), false);
+  assert.equal(Object.hasOwn(p, "prototype"), false);
+  assert.equal(p.cheapBonus.addPct, 2);
+  assert.equal(p.label, "Testwerte");
+  assert.deepEqual(plain(p.margins), [{ term: 6, pct: 20 }]);
+});
+
+test("isPricingPackage recognises calculation files only", () => {
+  assert.equal(M.isPricingPackage(pricingFixture()), true);
+  assert.equal(M.isPricingPackage({ schema: "carify-preisschaetzung/1" }), true);
+  // another version is still routed to the calculation import, which explains the problem
+  assert.equal(M.isPricingPackage({ schema: "carify-preisschaetzung/2" }), true);
+  const others = [
+    { schema: "carify-offerten/1", pricing: pricingFixture() }, // full settings file
+    { schema: "carify-offerten-design/1", branding: {} }, // design package
+    { schema: "carify-offerten-entwuerfe/1", docs: [] }, // drafts backup
+    { schema: "x-carify-preisschaetzung/1" },
+    { schema: "carify-preisschaetzung" },
+    { schema: 1 },
+    { ...pricingFixture(), schema: undefined },
+    {},
+    [pricingFixture()],
+    Object.assign([], { schema: "carify-preisschaetzung/1" }),
+    null,
+    undefined,
+    "carify-preisschaetzung/1",
+    JSON.stringify(pricingFixture()),
+    42,
+  ];
+  for (const data of others) assert.equal(M.isPricingPackage(data), false, String(JSON.stringify(data)).slice(0, 80));
+  // the settings and design imports do not take calculation files
+  assert.equal(M.isDesignPackage(pricingFixture()), false);
+  assert.throws(() => M.mergeSettings(pricingFixture()), /schema/);
+  assert.throws(() => M.mergeDesign(settingsWithTeam(), pricingFixture()), /Design-Paket/);
+});
+
+test("mergePricing replaces only the calculation, in a copy, and stamps the import date", () => {
+  const s = settingsWithTeam();
+  const before = JSON.stringify(s);
+  const pkg = pricingFixture();
+  const res = M.mergePricing(s, pkg, "2026-12-08");
+  assert.equal(res.ok, true);
+  assert.equal(res.error, "");
+  assert.equal(res.count, 40);
+  assert.equal(res.count, P.parsePackage(pricingFixture()).count);
+  assert.notEqual(res.settings, s);
+  const p = res.settings.pricing;
+  assert.equal(p.example, false);
+  assert.equal(p.label, "Testwerte (erfunden)");
+  assert.equal(p.importedAt, "2026-12-08");
+  assert.equal(p.paymentFeePct, 2.7);
+  assert.deepEqual(plain(p.margins), pricingFixture().margins);
+  assert.deepEqual(plain(p.insurance), { yearly: 1111, pctOfNewPrice: 1.11 });
+  // what gets stored comes back unchanged on the next load
+  assert.deepEqual(plain(M.mergeSettings(plain(res.settings)).pricing), plain(p));
+  // everything else stays; the settings and the file are untouched
+  assert.deepEqual(plain({ ...res.settings, pricing: null }), plain({ ...s, pricing: null }));
+  assert.equal(JSON.stringify(s), before);
+  assert.deepEqual(pkg, pricingFixture());
+  // a deep copy: editing the result changes neither
+  res.settings.team[0].name = "Geändert";
+  p.margins[0].pct = 1;
+  assert.equal(s.team[0].name, "Alex Beispiel");
+  assert.equal(s.pricing.margins[0].pct, P.DEFAULT_PARAMS.margins[0].pct);
+  assert.equal(pkg.margins[0].pct, 31);
+  // a file without a label gets a neutral one
+  const { label, ...unnamed } = pricingFixture();
+  assert.equal(label, "Testwerte (erfunden)");
+  assert.equal(M.mergePricing(s, unnamed, "2026-12-08").settings.pricing.label, "Importierte Kalkulation");
+});
+
+test("mergePricing sets importedAt only from a real date", () => {
+  const s = settingsWithTeam();
+  assert.equal(M.mergePricing(s, pricingFixture(), "2027-01-31").settings.pricing.importedAt, "2027-01-31");
+  for (const day of [undefined, null, "", "08.12.2026", "2026-02-31", "2026-12-8", "2026-12-08T10:00", 20261208]) {
+    const res = M.mergePricing(s, pricingFixture(), day);
+    assert.equal(res.ok, true);
+    assert.equal(res.settings.pricing.importedAt, "", String(day));
+  }
+});
+
+test("mergePricing refuses broken calculation files with the reason and keeps the settings", () => {
+  const s = M.mergePricing(settingsWithTeam(), pricingFixture(), "2026-12-01").settings;
+  const before = JSON.stringify(s);
+  const file = pricingFixture();
+  const { taxes, ...noTaxes } = file;
+  assert.ok(taxes);
+  const cases = [
+    [{ ...file, depreciation: { ...file.depreciation, bar: 1 }, foo: 2 }, /^Unbekannte Felder: depreciation\.bar, foo$/],
+    [noTaxes, /^Fehlende Felder: taxes\.yearly, taxes\.perPs$/],
+    [{ ...file, interestPct: 99 }, /^Ungültiger Wert: interestPct \(/],
+    [{ ...file, margins: [{ term: 12, pct: 61 }] }, /^Ungültiger Wert: margins\[0\]\.pct \(/],
+    [{ ...file, maintenance: { ...file.maintenance, perKmRp: 0.022 } }, /^Einheit prüfen: maintenance\.perKmRp /],
+    [{ ...file, schema: "carify-preisschaetzung/2" }, /^Andere Version/],
+    [{ ...file, schema: "carify-offerten/1" }, /keine Kalkulations-Datei/],
+    [null, /keine Kalkulations-Datei/],
+  ];
+  for (const [pkg, message] of cases) {
+    const res = M.mergePricing(s, pkg, "2026-12-08");
+    assert.equal(res.ok, false);
+    assert.equal(res.settings, s); // the same object, nothing to save
+    assert.equal(res.count, 0);
+    assert.equal(res.error, P.parsePackage(pkg).error); // exactly the message of the strict check
+    assert.match(res.error, message);
+  }
+  assert.equal(JSON.stringify(s), before);
+  assert.equal(s.pricing.importedAt, "2026-12-01");
+});
+
+test("pricingPackage exports the calculation so that it imports again unchanged", () => {
+  const s = M.mergePricing(settingsWithTeam(), pricingFixture(), "2026-12-08").settings;
+  const pkg = M.pricingPackage(s);
+  assert.equal(M.isPricingPackage(pkg), true);
+  assert.equal(Object.hasOwn(pkg, "example"), false);
+  assert.equal(Object.hasOwn(pkg, "importedAt"), false);
+  // the export of the imported fixture is the fixture again: nothing added, nothing lost
+  assert.deepEqual(plain(pkg), pricingFixture());
+  const parsed = P.parsePackage(JSON.stringify(pkg));
+  assert.equal(parsed.ok, true, parsed.error);
+  assert.deepEqual(plain({ ...parsed.params, importedAt: "2026-12-08" }), plain(s.pricing));
+  const again = M.mergePricing(s, pkg, "2027-01-15");
+  assert.equal(again.ok, true);
+  assert.deepEqual(plain({ ...again.settings.pricing, importedAt: "2026-12-08" }), plain(s.pricing));
+  // the example values export as a valid file, too; imported they count as checked
+  const ex = P.parsePackage(M.pricingPackage(M.mergeSettings(null)));
+  assert.equal(ex.ok, true, ex.error);
+  assert.equal(ex.params.label, "Beispielwerte");
+  assert.equal(ex.params.example, false);
+});
+
+test("a full settings export and import keeps the calculation", () => {
+  // like «Einstellungen exportieren» → file → «Einstellungen importieren»
+  const roundTrip = (s) => M.mergeSettings(JSON.parse(JSON.stringify({ ...s, label: s.label || "CARIFY" })));
+  const imported = M.mergePricing(settingsWithTeam(), pricingFixture(), "2026-12-08").settings;
+  const back = roundTrip(imported);
+  assert.deepEqual(plain(back.pricing), plain(imported.pricing));
+  assert.equal(back.pricing.example, false);
+  assert.equal(back.pricing.label, "Testwerte (erfunden)");
+  assert.equal(back.pricing.importedAt, "2026-12-08");
+  assert.deepEqual(plain(back.team), plain(imported.team));
+  // example values edited by hand but not marked as checked stay example values
+  const edited = M.mergeSettings(null);
+  edited.pricing.label = "Entwurf Testteam";
+  edited.pricing.interestPct = 4.2;
+  const back2 = roundTrip(edited);
+  assert.equal(back2.pricing.example, true);
+  assert.equal(back2.pricing.label, "Entwurf Testteam");
+  assert.equal(back2.pricing.interestPct, 4.2);
+  assert.equal(back2.pricing.importedAt, "");
+  // a design package import keeps the calculation; the design package does not carry it
+  const px = "data:image/png;base64,iVBORw0KGgo=";
+  const withDesign = M.mergeDesign(imported, { schema: "carify-offerten-design/1", branding: { chartImage: px } });
+  assert.equal(withDesign.branding.chartImage, px);
+  assert.deepEqual(plain(withDesign.pricing), plain(imported.pricing));
+  assert.equal(Object.hasOwn(M.designPackage(imported), "pricing"), false);
 });

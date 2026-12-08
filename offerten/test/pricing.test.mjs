@@ -7,6 +7,8 @@ const pctx = loadLib("pricing.js");
 const P = pctx.CarifyPricing;
 // The model for the VAT helpers, loaded in the order of index.html.
 const M = loadLib("format.js", "pricing.js", "defaults.js", "model.js").CarifyModel;
+// Only the reference for the URL rule: pricing.js keeps its own copy of CarifyListing.safeUrl.
+const L = loadLib("listing.js").CarifyListing;
 // Objects from the vm context have other prototypes; compare plain copies.
 const plain = (v) => JSON.parse(JSON.stringify(v));
 
@@ -479,18 +481,23 @@ test("dealer wish: exact D on its term, the same factor on all other terms", () 
   }
 
   // invalid wishes and factors are ignored
-  // (a wish equal to the proposal is no adjustment either)
-  const wishes = [{ term: 7, dIncl: wish }, { term: 12, dIncl: 0 }, { term: 12, dIncl: -50 }, { term: 12, dIncl: "abc" }, { term: 12 }, "12:900", null, { term: 12, dIncl: proposed }];
-  for (const dealerRequest of wishes) {
+  // (a wish equal to the proposal is no adjustment either); no usable wish: no warning,
+  // an amount that gives a factor outside 0.1–10 (also 0 or negative): a warning
+  const silent = [{ term: 7, dIncl: wish }, { term: 12, dIncl: "abc" }, { term: 12 }, "12:900", null, { term: 12, dIncl: proposed }];
+  const warned = [{ term: 12, dIncl: 0 }, { term: 12, dIncl: -50 }];
+  for (const dealerRequest of silent.concat(warned)) {
     const r = P.estimate(usedCar(), { ...OPTS, dealerRequest });
     assert.equal(r.dealerFactor, 1, JSON.stringify(dealerRequest));
     assert.equal(r.dealerAdjustPct, 0);
     assert.ok(!codes(r).includes("dealerAdjusted"));
+    assert.equal(codes(r).includes("dealerRequestIgnored"), warned.includes(dealerRequest), JSON.stringify(dealerRequest));
     assert.deepEqual(plain(r.rows), plain(before.rows));
   }
-  for (const dealerFactor of [0.2, 3, "x", NaN, 1]) {
+  // a dealer factor works from 0.1 to 10; others are ignored without a warning
+  for (const dealerFactor of [0.05, 0.0999, 10.01, 20, -1, "x", NaN, Infinity, 1]) {
     const r = P.estimate(usedCar(), { ...OPTS, dealerFactor });
-    assert.equal(r.dealerFactor, 1);
+    assert.equal(r.dealerFactor, 1, String(dealerFactor));
+    assert.deepEqual(plain(r.warnings), plain(before.warnings));
     assert.deepEqual(plain(r.rows), plain(before.rows));
   }
 });
@@ -526,12 +533,69 @@ test("waterfall: adjusted rows keep the proposed cost parts, the adjustment is t
   }
   // without an adjustment: no adjustment part
   assert.ok(before.rows.every((y) => y.partsChf.adjust === 0 && y.parts.adjust === 0));
-  // a wish that rounds to CHF 0.00, or one beyond any amount, is no wish
+  // a wish that rounds to CHF 0.00, or one beyond any amount, is not applied: a warning, no adjustment
   for (const dIncl of [0.004, "0.00", 1e308]) {
     const r = P.estimate(usedCar(), { ...OPTS, dealerRequest: { term: 12, dIncl } });
     assert.equal(r.dealerFactor, 1, String(dIncl));
     assert.ok(!codes(r).includes("dealerAdjusted"));
+    assert.ok(codes(r).includes("dealerRequestIgnored"), String(dIncl));
     assert.deepEqual(plain(r.rows), plain(before.rows));
+  }
+});
+
+test("dealer factor 0.1–10: a wish outside is not applied, an applied factor carries over to other km packages", () => {
+  const before = P.estimate(usedCar(), OPTS);
+  const proposed = row(before, 12).dIncl;
+  const ask = (dIncl, extra) => P.estimate(usedCar(), { ...OPTS, ...extra, dealerRequest: { term: 12, dIncl } });
+  const ignored = { code: "dealerRequestIgnored", field: "", level: "fix", text: "Händler-Wunsch nicht übernommen – Betrag bitte prüfen." };
+  // 10 × the proposal is the upper limit: applied, and the factor works for another km package
+  const top = ask(proposed * 10);
+  assert.equal(top.dealerFactor, 10);
+  assert.equal(top.dealerAdjustPct, 900);
+  assert.equal(row(top, 12).dIncl, proposed * 10);
+  assert.equal(top.warnings.find((w) => w.code === "dealerAdjusted").text, "Händlervergütung angepasst: +900 % auf alle Laufzeiten.");
+  assert.ok(!codes(top).includes("dealerRequestIgnored"));
+  const other = P.estimate(usedCar(), { ...OPTS, kmPerMonth: 2500, dealerFactor: top.dealerFactor });
+  assert.equal(other.dealerFactor, 10);
+  assert.ok(codes(other).includes("dealerAdjusted"));
+  // a tenth of the proposal is the lower limit, decided on the reported (rounded) factor:
+  // 811 / 10 = 81.10 gives 0.09999999999999999 in floating point, reported as 0.1
+  assert.equal(proposed, 811);
+  assert.equal(81.1 / 811 < 0.1, true);
+  const low = ask(81.1);
+  assert.equal(low.dealerFactor, 0.1);
+  assert.equal(low.dealerAdjustPct, -90);
+  assert.equal(row(low, 12).dIncl, 81.1);
+  assert.equal(P.estimate(usedCar(), { ...OPTS, kmPerMonth: 500, dealerFactor: low.dealerFactor }).dealerFactor, 0.1);
+  // just outside: the wish is not applied, the proposal stays, and the dealer is asked again
+  for (const dIncl of [proposed * 10 + 1, 81.09, 1, 9000, 10000000]) {
+    const r = ask(dIncl);
+    assert.equal(r.dealerFactor, 1, String(dIncl));
+    assert.equal(r.dealerAdjustPct, 0);
+    assert.deepEqual(plain(r.rows), plain(before.rows));
+    assert.deepEqual(plain(r.warnings), [ignored]);
+  }
+  // inside the range the wish is applied as before
+  for (const dIncl of [82, proposed * 2, proposed * 9.9]) {
+    const r = ask(dIncl);
+    assert.ok(r.dealerFactor >= 0.1 && r.dealerFactor <= 10 && r.dealerFactor !== 1, String(dIncl));
+    assert.equal(row(r, 12).dIncl, P.round2(dIncl));
+    assert.ok(!codes(r).includes("dealerRequestIgnored"));
+    // every applied factor can be carried over
+    assert.equal(P.estimate(usedCar(), { ...OPTS, kmPerMonth: 1000, dealerFactor: r.dealerFactor }).dealerFactor, r.dealerFactor);
+  }
+  // a valid dealer factor wins over any wish, also over one that would be ignored: no warning
+  const forced = ask(1, { dealerFactor: 0.1 });
+  assert.equal(forced.dealerFactor, 0.1);
+  assert.ok(!codes(forced).includes("dealerRequestIgnored"));
+  for (const dealerFactor of [0.1, 0.2, 3, 10]) {
+    const r = P.estimate(usedCar(), { ...OPTS, dealerFactor });
+    assert.equal(r.dealerFactor, dealerFactor);
+    for (const x of r.rows) {
+      assert.ok(Math.abs(x.dExcl - Math.ceil(sum(row(before, x.term).parts) * dealerFactor)) <= 1, `factor ${dealerFactor} T ${x.term}`);
+      assert.equal(x.dIncl, M.vatIncl(x.dExcl, 8.1));
+      assert.ok(x.marginPct >= x.targetPct - 0.01);
+    }
   }
 });
 
@@ -565,6 +629,50 @@ test("the listing link is kept only as an https URL", () => {
   assert.equal(url("  HTTPS://www.example.ch:8443/a  "), "https://www.example.ch:8443/a");
   const bad = ["javascript:alert(1)", "data:text/html,x", "http://www.example.ch/a", "https://user@www.example.ch/", "https://www.example.ch/a b", "https://www.example.ch/a\\b", "//www.example.ch/a", "https://", `https://www.example.ch/${"x".repeat(2000)}`, 42, null];
   for (const u of bad) assert.equal(url(u), "", String(u).slice(0, 40));
+});
+
+test("the listing link follows exactly the URL rule of CarifyListing.safeUrl", () => {
+  const url = (u) => P.estimate({ price: 30000, url: u }, { ...OPTS, terms: [12] }).vehicle.url;
+  // invisible, bidi and C1 control characters and lone surrogates (the old copy let them through)
+  const sneaky = ["\u202e", "\u200b", "\u200e", "\u0085", "\u0080", "\u009f", "\u00ad", "\u061c", "\u180e", "\u2066", "\u2069", "\u2060", "\u034f", "\ufe0f", "\u3164", "\ufff9", "\ud83d", "\ude97", "\u{e0041}"];
+  for (const ch of sneaky) {
+    const u = `https://www.example.ch/inserat${ch}/123`;
+    assert.equal(L.safeUrl(u), "", JSON.stringify(u));
+    assert.equal(url(u), "", JSON.stringify(u));
+  }
+  // every character class at the edges of the rule, in the host, the path and at the end
+  const chars = [0x00, 0x09, 0x1f, 0x20, 0x7f, 0x80, 0x85, 0x9f, 0xa0, 0xad, 0x34f, 0x600, 0x61c, 0x115f, 0x17b4, 0x180b, 0x180e, 0x2000, 0x200b, 0x200d, 0x200f, 0x2028, 0x202a, 0x202e, 0x2060, 0x2065, 0x2066, 0x206f, 0x3000, 0x3164, 0xfe00, 0xfeff, 0xffa0, 0xfff9, 0xfffc, 0xfffd, 0x1d173, 0xe0001, 0xe0100]
+    .map((c) => String.fromCodePoint(c))
+    .concat(["\ud800", "\udfff", "🚗", "\\", "@", ":", "/", "#", "?", "é", "ñ", "%E2%80%AE", "A", "-"]);
+  const bases = ["https://www.example.ch/inserat/123?x=1#top", "HTTPS://example.ch:8443/a", "https://a.ch", "https://a.ch/fahrzeug/müller"];
+  let kept = 0;
+  let dropped = 0;
+  const compare = (u) => {
+    const expected = L.safeUrl(u);
+    assert.equal(url(u), expected, JSON.stringify(u));
+    if (!expected) dropped += 1;
+    else {
+      kept += 1;
+      // accepted links are kept as they are (trimmed, scheme in lower case)
+      assert.equal(expected, "https://" + u.trim().slice(8), JSON.stringify(u));
+    }
+  };
+  for (const base of bases) for (const ch of chars) for (const at of [8, 12, base.length]) compare(base.slice(0, at) + ch + base.slice(at));
+  // seeded random links built from the same characters
+  let seed = 4021;
+  const rnd = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const pool = chars.concat("abcxyz0129.-_~%=&".split(""));
+  for (let i = 0; i < 600; i++) {
+    let u = ["https://", "HTTPS://", " https://", "http://", "https:/"][Math.floor(rnd() * 5)];
+    const n = 1 + Math.floor(rnd() * 24);
+    for (let k = 0; k < n; k++) u += rnd() < 0.85 ? "abcdefgh0123.-/?#="[Math.floor(rnd() * 18)] : pool[Math.floor(rnd() * pool.length)];
+    compare(u);
+  }
+  assert.ok(kept > 150 && dropped > 300, `kept ${kept}, dropped ${dropped}`);
+  assert.equal(url("https://www.example.ch/inserat/123?x=1#top"), "https://www.example.ch/inserat/123?x=1#top");
 });
 
 test("fuel names are normalized to the fuel codes; only electric cars get the steeper curve", () => {
@@ -772,6 +880,185 @@ test("toPackage and parsePackage round-trip; the export leaves out example and i
   const example = P.parsePackage(JSON.stringify(P.toPackage(P.DEFAULT_PARAMS)));
   assert.equal(example.ok, true);
   assert.deepEqual(plain(example.params), { ...plain(P.DEFAULT_PARAMS), example: false });
+});
+
+test("per-km tariffs are 0 or within the unit range, in saved settings and import files alike", () => {
+  // 0 (no per-km costs) imports, and saved settings with 0 export and import again
+  const zero = pkg();
+  zero.maintenance.perKmRp = 0;
+  zero.maintenance.perKmRpPer10k = 0;
+  const res = P.parsePackage(JSON.stringify(zero));
+  assert.equal(res.ok, true);
+  assert.deepEqual(plain(res.params.maintenance), { monthly: 40, perKmRp: 0, perKmRpPer10k: 0 });
+  const saved = P.normalizeParams({ ...P.defaultParams(), maintenance: { monthly: 30, perKmRp: "0", perKmRpPer10k: 0 } });
+  assert.deepEqual(plain(saved.maintenance), { monthly: 30, perKmRp: 0, perKmRpPer10k: 0 });
+  const again = P.parsePackage(JSON.stringify(P.toPackage(saved)));
+  assert.equal(again.ok, true);
+  assert.deepEqual(plain(again.params.maintenance), plain(saved.maintenance));
+  // with 0 Rappen per km the maintenance is the monthly amount alone
+  const r = P.estimate(usedCar(), OPTS, saved);
+  assert.ok(r.rows.every((x) => x.parts.maintenance === 30));
+  // between 0 and the lower bound (likely CHF instead of Rappen) or out of range: a unit error
+  const unit = (path, value) => {
+    const data = pkg();
+    data.maintenance[path] = value;
+    return P.parsePackage(JSON.stringify(data)).error;
+  };
+  for (const value of [0.1, 0.0102, 1e-9, -1, 31]) assert.equal(unit("perKmRp", value), "Einheit prüfen: maintenance.perKmRp in Rappen pro km (0.2–30)", String(value));
+  for (const value of [0.04, 1e-9, -0.5, 5.5]) assert.equal(unit("perKmRpPer10k", value), "Einheit prüfen: maintenance.perKmRpPer10k in Rappen pro km je CHF 10'000 Neupreis (0.05–5)", String(value));
+  assert.equal(unit("perKmRp", "1.5"), "Ungültiger Wert: maintenance.perKmRp (erlaubt 0 oder 0.2–30)");
+  for (const value of [0.2, 30]) assert.equal(unit("perKmRp", value), undefined);
+  for (const value of [0.05, 5]) assert.equal(unit("perKmRpPer10k", value), undefined);
+  // saved settings follow the same rule: such a value falls back to the example value
+  const gap = P.normalizeParams({ maintenance: { monthly: 30, perKmRp: 0.1, perKmRpPer10k: 0.04 } });
+  assert.deepEqual(plain(gap.maintenance), { monthly: 30, perKmRp: 1.5, perKmRpPer10k: 0.5 });
+  assert.deepEqual(plain(P.normalizeParams({ maintenance: { perKmRp: 0.2, perKmRpPer10k: 0.05 } }).maintenance), { monthly: 30, perKmRp: 0.2, perKmRpPer10k: 0.05 });
+});
+
+test("labels are cut at 80 characters without a trailing space or half an emoji", () => {
+  const label = (s) => P.normalizeParams({ label: s }).label;
+  // the cut would end on the space after 79 characters
+  assert.equal(label(`${"a".repeat(79)} bcd`), "a".repeat(79));
+  // an emoji across the cut is dropped whole; a lone surrogate becomes U+FFFD
+  assert.equal(label(`${"a".repeat(79)}🚗 und mehr`), "a".repeat(79));
+  assert.equal(label("Kalkulation \ud83d 2026"), "Kalkulation \ufffd 2026");
+  // control characters (also C1) and any whitespace collapse to one space
+  assert.equal(label("  Kalkulation\u0085\t\u00a0Winter\n2026  "), "Kalkulation Winter 2026");
+  for (const s of [`${"a".repeat(79)} bcd`, `${"🚗".repeat(50)}`, `x${"\u200b ".repeat(60)}`]) {
+    const once = label(s);
+    assert.ok(once.length <= 80 && once === once.trim(), JSON.stringify(s));
+    assert.equal(label(once), once);
+    // export and import keep it
+    assert.equal(P.parsePackage(JSON.stringify(P.toPackage({ ...P.defaultParams(), label: s }))).params.label, once);
+  }
+});
+
+test("property: any saved settings export with toPackage and import again unchanged (seeded, 600 cases)", () => {
+  let seed = 81226;
+  const rnd = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const pick = (list) => list[Math.floor(rnd() * list.length)];
+  const int = (lo, hi) => lo + Math.floor(rnd() * (hi - lo + 1));
+  const JUNK = [null, "", "abc", true, [], {}, NaN, Infinity, -Infinity, 1e300, -1e300, 5e-324, -0, "1e3", "12abc"];
+  // a value for a numeric field: anywhere in or around the range, a bound, a Swiss string or junk
+  const swiss = (n) => {
+    const [i, d] = String(Math.abs(n)).split(".");
+    return `${n < 0 ? "-" : ""}${i.replace(/\B(?=(\d{3})+(?!\d))/g, "'")}${d ? `${pick([".", ","])}${d}` : ""}`;
+  };
+  const number = (lo, hi) => {
+    const span = hi - lo;
+    const raw = pick([
+      () => lo + rnd() * span,
+      () => Math.round((lo + rnd() * span) * 100) / 100,
+      () => lo,
+      () => hi,
+      () => 0,
+      () => lo + rnd() * span * 0.02, // close to the lower bound (unit gaps)
+      () => lo - 0.001 - rnd() * span,
+      () => hi + 0.001 + rnd() * span,
+    ])();
+    const r = rnd();
+    if (r < 0.1) return pick(JUNK);
+    if (r < 0.25) return swiss(raw);
+    if (r < 0.3) return ` ${raw} `;
+    return raw;
+  };
+  const RANGES = {
+    paymentFeePct: [0, 60],
+    "cheapBonus.belowChf": [0, 1e7],
+    "cheapBonus.addPct": [0, 60],
+    "depreciation.base": [-3, 0],
+    "depreciation.year1": [-3, 0],
+    "depreciation.year2": [-3, 0],
+    "depreciation.later": [-3, 0],
+    "depreciation.kmFactor": [-3, 0],
+    "depreciation.kmScale": [1, 1e7],
+    "depreciation.evPerYear": [-3, 0],
+    "depreciation.evBase": [-1, 1],
+    interestPct: [0, 60],
+    "maintenance.monthly": [0, 1e7],
+    "maintenance.perKmRp": [0, 30],
+    "maintenance.perKmRpPer10k": [0, 5],
+    "taxes.yearly": [0, 1e7],
+    "taxes.perPs": [0, 1e7],
+    "oneTime.registration": [0, 1e7],
+    "oneTime.handover": [0, 1e7],
+    dealerMarkupPct: [0, 60],
+    "insurance.yearly": [0, 1e7],
+    "insurance.pctOfNewPrice": [0, 60],
+    depreciationCoveragePct: [0, 150],
+    kmPerYearTypical: [1000, 100000],
+    "newPriceEstimate.maxAge": [1, 30],
+    "newPriceEstimate.maxKm": [10000, 1e6],
+    "newPriceEstimate.maxFactor": [1.2, 10],
+  };
+  const text = () => {
+    const parts = ["Kalkulation", " ", "  ", "\t", "\n", "\u0085", "\u0000", "\u00a0", "Winter", "2026", "ä", "🚗", "\ud83d", "\ude97", "\u200b", "«", "x".repeat(int(1, 90))];
+    let s = "";
+    for (let k = int(0, 12); k > 0; k--) s += pick(parts);
+    return s;
+  };
+  const list = (make, max) => Array.from({ length: int(0, max) }, make);
+  const randomParams = () => {
+    const input = {};
+    for (const [path, [lo, hi]] of Object.entries(RANGES)) {
+      if (rnd() < 0.15) continue; // missing
+      const [group, leaf] = path.split(".");
+      if (!leaf) input[path] = number(lo, hi);
+      else {
+        if (!Object.hasOwn(input, group)) input[group] = rnd() < 0.05 ? pick(["x", 42, null, []]) : {};
+        if (input[group] && typeof input[group] === "object" && !Array.isArray(input[group])) input[group][leaf] = number(lo, hi);
+      }
+    }
+    if (rnd() < 0.9) {
+      input.margins = rnd() < 0.1 ? pick(JUNK) : list(() => (rnd() < 0.1 ? pick(JUNK) : { term: rnd() < 0.2 ? pick([0, 121, 1.5, "12", "x"]) : int(1, 120), pct: number(0, 60) }), 12);
+    }
+    if (rnd() < 0.8) input.kmOptions = rnd() < 0.1 ? pick(JUNK) : list(() => (rnd() < 0.15 ? pick([50, 25000, 750.5, "1'500", "x"]) : int(100, 20000)), 14);
+    if (rnd() < 0.8) input.terms = rnd() < 0.1 ? pick([12, "24", ...JUNK]) : list(() => (rnd() < 0.15 ? pick([0, 121, 2.5, "36", null]) : int(1, 120)), 10);
+    if (rnd() < 0.8) input.defaultKm = rnd() < 0.2 ? pick(JUNK) : pick([int(0, 30000), swiss(int(100, 20000))]);
+    if (rnd() < 0.8) input.roundTo = pick([1, 5, 10, "5", "10", 2, 0, 10.5, null, "x"]);
+    if (rnd() < 0.8) {
+      if (!Object.hasOwn(input, "cheapBonus") || !input.cheapBonus || typeof input.cheapBonus !== "object" || Array.isArray(input.cheapBonus)) input.cheapBonus = {};
+      input.cheapBonus.basis = pick(["price", "newPrice", "list", "", null, 1]);
+    }
+    if (rnd() < 0.8) input.label = rnd() < 0.1 ? pick([42, null, {}]) : text();
+    if (rnd() < 0.5) input.example = pick([true, false, "true", 1]);
+    if (rnd() < 0.5) input.importedAt = pick(["2026-12-08", "2024-02-29", "2026-02-29", "", "x", 20261208]);
+    if (rnd() < 0.3) input.schema = pick(["carify-preisschaetzung/1", "carify-preisschaetzung/2", "x"]);
+    if (rnd() < 0.2) input.extra = { a: 1 };
+    if (rnd() < 0.1) {
+      // own keys as JSON.parse creates them (Object.assign would set the prototype instead)
+      for (const [key, value] of [["__proto__", { polluted: 1 }], ["constructor", { prototype: { polluted: 2 } }]]) {
+        Object.defineProperty(input, key, { value, enumerable: true, writable: true, configurable: true });
+      }
+    }
+    return input;
+  };
+  const strip = (params) => {
+    const { example, importedAt, ...rest } = plain(params);
+    return rest;
+  };
+  for (let i = 0; i < 600; i++) {
+    const input = randomParams();
+    const at = `case ${i}`;
+    const saved = P.normalizeParams(input);
+    assertClean(saved, at);
+    // normalized settings stay as they are (the settings tab normalizes after every edit)
+    assert.deepEqual(plain(P.normalizeParams(saved)), plain(saved), at);
+    const file = P.toPackage(saved);
+    // through a file as the app writes it: pretty-printed UTF-8, sometimes with a BOM
+    const json = (rnd() < 0.2 ? "\ufeff" : "") + JSON.stringify(file, null, rnd() < 0.5 ? 2 : 0);
+    const back = P.parsePackage(Buffer.from(json, "utf8").toString("utf8"));
+    assert.equal(back.ok, true, `${at}: ${back.error}`);
+    assert.equal(back.count, 32 + saved.margins.length, at);
+    assert.equal(back.params.example, false, at);
+    assert.equal(back.params.importedAt, "", at);
+    assert.deepEqual(strip(back.params), strip(saved), at);
+    assert.deepEqual(plain(P.toPackage(back.params)), plain(file), at);
+  }
+  assert.equal({}.polluted, undefined);
 });
 
 test("normalizeParams is tolerant: invalid fields fall back to their default, unknown keys are dropped", () => {

@@ -676,10 +676,26 @@ test("numbers never come out as -0", () => {
     assert.ok(Object.is(L[fn](-0), 0), fn);
     assert.equal(L[fn](Infinity), null, fn);
   }
-  assert.ok(Object.is(L.parseKm(-0.4), 0)); // Math.round(-0.4) is -0
-  assert.ok(Object.is(L.parsePower(-0.2), 0));
+  // a negative number is no value at all (see below), so Math.round(-0.4) = -0 cannot come out
+  assert.equal(L.parseKm(-0.4), null);
+  assert.equal(L.parsePower(-0.2), null);
+  assert.ok(Object.is(L.parseKm(0.4), 0));
   const r = L.fromPayload(JSON.parse('{"v":1,"ld":[{"@type":"Car","name":"Opel Test","mileageFromOdometer":{"value":-0,"unitCode":"KMT"}}]}'));
   assert.ok(Object.is(r.vehicle.km, 0));
+});
+
+test("parseChf, parseKm and parsePower give null for a negative or non-finite number", () => {
+  for (const fn of ["parseChf", "parseKm", "parsePower"]) {
+    for (const bad of [-1, -0.0001, -64900, -Number.MIN_VALUE, -Infinity, Infinity, NaN]) assert.equal(L[fn](bad), null, `${fn}(${bad})`);
+    assert.equal(L[fn](0), 0, fn);
+  }
+  assert.equal(L.parseChf(64900.5), 64900.5);
+  assert.equal(L.parseKm(77100.6), 77101);
+  assert.equal(L.parsePower(476.4), 476);
+  // strings ignore a minus sign, as before
+  assert.equal(L.parseChf("-64'900"), 64900);
+  assert.equal(L.parseKm("-77'100 km"), 77100);
+  assert.equal(L.parsePower("-476 PS"), 476);
 });
 
 test("decodePayload drops __proto__ keys and limits the nesting depth", () => {
@@ -731,6 +747,87 @@ test("the first VAT marker on the price line decides whether the price is excl. 
   assert.equal(vat("Prix CHF 38'760.– HT"), true);
   assert.equal(vat("Preis: CHF 41'900.–\nzzgl. MwSt."), true);
   assert.equal(vat("Preis: CHF 41'900.–\ninkl. MwSt."), false);
+});
+
+test("a price is only excl. VAT with a VAT word: not for 'exkl. Überführung' or a trim like 'Exclusive'", () => {
+  const vat = (text) => {
+    const r = L.parseText(text);
+    assert.ok(r.vehicle.price > 0, `no price in ${JSON.stringify(text)}`);
+    return r.vehicle.priceVatExcl;
+  };
+  const excl = [
+    // de
+    "Preis: CHF 38'760.– exkl. MwSt.",
+    "Preis: CHF 38'760.– exkl. 8.1 % MwSt.",
+    "Preis: CHF 38'760.– exklusive Mehrwertsteuer",
+    "Preis: CHF 38'760.– zzgl. 8,1 % MwSt.",
+    "Preis: CHF 38'760.– zzgl. gesetzl. MwSt.",
+    "Preis: CHF 38'760.– zuzüglich der gesetzlichen Mehrwertsteuer",
+    "Preis: CHF 38'760.– exkl. USt.",
+    "Preis: CHF 38'760.– ohne MwSt.",
+    "Preis: CHF 38'760.– plus MWST",
+    "Preis: CHF 38'760.– + MwSt.",
+    "Preis: CHF 38'760.– MWST exkl.",
+    "Preis: CHF 38'760.– netto",
+    "Preis\nCHF 38'760.–\nexklusive MwSt.",
+    // fr
+    "Prix: Fr. 38 760.- HT",
+    "Prix: Fr. 38 760.- hors TVA",
+    "Prix: Fr. 38 760.- excl. TVA",
+    "Prix: Fr. 38 760.- TVA non comprise",
+    // it
+    "Prezzo CHF 38'760.– IVA esclusa",
+    "Prezzo CHF 38'760.– escl. IVA",
+    "Prezzo CHF 38'760.– + IVA",
+    // en
+    "Price CHF 38'760 excl. VAT",
+    "Price CHF 38'760 excluding VAT",
+    "Price CHF 38'760 exclusive of VAT",
+    "Price CHF 38'760 plus VAT",
+    "Price CHF 38'760 VAT excluded",
+  ];
+  const notExcl = [
+    // de: other things excluded, trim names, a discount "netto" price, incl. markers first
+    "Preis: CHF 41'900.– exkl. Überführung",
+    "CHF 41'900.– exkl. Überführung",
+    "Preis: CHF 41'900.– exkl. Überführung, inkl. MwSt.",
+    "Preis: CHF 41'900.– inkl. 8.1 % MwSt., exkl. Zubehör",
+    "Preis: CHF 41'900.– inkl. gesetzl. MwSt. (exkl. MwSt. CHF 38'760.–)",
+    "Preis: CHF 41'900.– MwSt. inkl. (exkl. MwSt. CHF 38'760.–)",
+    "Preis: CHF 41'900.– MwSt. Exclusive",
+    "Mercedes-Benz C 200 Exclusive CHF 41'900.–",
+    "Preis: CHF 41'900.– (Ausstattung Exclusive)",
+    "Preis\nCHF 41'900.–\nExclusive",
+    "Preis\nCHF 41'900.–\nExcellence",
+    "Preis\nCHF 41'900.–\nExklusiv-Paket",
+    "Nettopreis CHF 29'900.–",
+    "CHF 29'900.– (Netto-Barzahlungspreis)",
+    "Preis CHF 41'900.– ohne Anzahlung",
+    "Preis CHF 41'900.– Plus-Paket",
+    // fr
+    "Prix: Fr. 41 900.- (excl. livraison)",
+    "Prix: Fr. 41 900.- TTC (HT Fr. 38 760.-)",
+    "Prix: Fr. 41 900.- y compris la TVA (hors TVA 38 760.-)",
+    // it
+    "Prezzo CHF 41'900.– (esclusa consegna)",
+    "Prezzo CHF 41'900.– IVA compresa (IVA esclusa 38'760.–)",
+    // en
+    "Price CHF 41'900 Exclusive edition",
+    "Price CHF 41'900 excluding delivery",
+    "Price CHF 41'900 incl. VAT (excl. VAT CHF 38'760)",
+  ];
+  for (const text of excl) assert.equal(vat(text), true, JSON.stringify(text));
+  for (const text of notExcl) assert.equal(vat(text), false, JSON.stringify(text));
+  // the pasted text of a whole listing: a trim line right after the price does not count either
+  const trim = L.parseText(GERMAN.replace("CHF 41'900.–\n", "CHF 41'900.–\nExclusive Line\n"));
+  assert.equal(trim.vehicle.price, 41900);
+  assert.equal(trim.vehicle.priceVatExcl, false);
+  // long price lines full of near-markers stay fast
+  for (const unit of ["exkl. ", "+ ", "zzgl der der ", "inkl. gesetzl. ", "mwst. ", "exkl der the of 8.1% "]) {
+    const started = performance.now();
+    L.parseText("Preis: CHF 41'900.– " + unit.repeat(Math.ceil(200000 / unit.length)));
+    assert.ok(performance.now() - started < 200, unit);
+  }
 });
 
 test("found lists priceVatExcl with every price so a stale flag is never kept", () => {
@@ -828,6 +925,14 @@ test("safeUrl lower-cases the scheme and rejects invisible, bidi and control cha
   for (const bad of ["https://evil.example/\u202ehc.anilotua", "https://a.ch/\u200bx", "https://a.ch/x\u0085", "https://a.ch\\@b.ch/", "https://user:pw@a.ch/", "https://a.ch:80@b.ch/", "https:///x", "ftp://a.ch/"]) {
     assert.equal(L.safeUrl(bad), "", JSON.stringify(bad));
   }
+  // every invisible or format character (Unicode Cf and Default_Ignorable_Code_Point) and lone surrogates
+  for (const ch of ["\u061c", "\u180e", "\u2066", "\u034f", "\ufe0f", "\u3164", "\u115f", "\ufff9", "\u{e0041}", "\u{1d173}", "\ud83d", "\ude97"]) {
+    assert.equal(L.safeUrl(`https://a.ch/x${ch}y`), "", JSON.stringify(ch));
+  }
+  // visible non-ASCII characters and emoji in the path are fine
+  assert.equal(L.safeUrl("https://a.ch/fahrzeug/m\u00fcller-\ud83d\ude97"), "https://a.ch/fahrzeug/m\u00fcller-\ud83d\ude97");
+  // an encoded invisible character in a link slug is a separator
+  assert.deepEqual(plain(L.hintsFromUrl("https://www.autolina.ch/vehicles/bmw-x5%D8%9Cmuster%E2%80%8Cx/42")), { host: "www.autolina.ch", make: "BMW", model: "X5 Muster X" });
 });
 
 test("hintsFromUrl turns encoded control characters in a slug into separators", () => {

@@ -54,12 +54,16 @@ globalThis.CarifyListing = (function () {
     return cut(clean(cut(v, max + 50)).replace(/\s+/g, " ").trim(), max).trim();
   }
 
-  // "" or an https URL (no spaces, control or invisible characters, no user info, at most 2000
-  // characters). The scheme is written in lower case.
+  // "" or an https URL: at most 2000 characters; no whitespace, backslash, control character (C0, C1),
+  // format, invisible or bidi character (Unicode Cf and Default_Ignorable_Code_Point) or lone surrogate;
+  // the host is [a-z0-9.-] with an optional port, so there is no user info. The scheme is written in
+  // lower case. pricing.js keeps an exact copy of this rule.
+  const URL_UNSAFE = /[\s\\\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u;
+
   function safeUrl(v) {
     if (typeof v !== "string") return "";
     const s = v.trim();
-    if (s.length > MAX_URL || /[\s\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\\]/.test(s)) return "";
+    if (s.length > MAX_URL || URL_UNSAFE.test(s)) return "";
     if (!/^https:\/\/[a-z0-9.-]{1,253}(?::\d{1,5})?(?:[/?#]|$)/i.test(s)) return "";
     return "https://" + s.slice(8);
   }
@@ -149,9 +153,13 @@ globalThis.CarifyListing = (function () {
   // Value parsers (string → value | null), exported for the app's input fields
   // ---------------------------------------------------------------------------
 
+  // A number typed into a field: a negative or non-finite number is no value (-0 counts as 0).
+  // Strings ignore a minus sign anyway.
+  const amount = (n) => (n >= 0 ? fin(n) : null);
+
   // "CHF 64'900.–", "Fr. 64 900.-", "64.900", "64'900 CHF" → 64900. Prefers an amount next to CHF/Fr.
   function parseChf(v) {
-    if (typeof v === "number") return fin(v);
+    if (typeof v === "number") return amount(v);
     if (typeof v !== "string") return null;
     const low = clean(v).toLowerCase();
     const t = currencyAmount(low, 0) || findNumber(low, () => true);
@@ -160,7 +168,7 @@ globalThis.CarifyListing = (function () {
 
   // "77'100 km" → 77100. Without a km unit the first number counts ("77100"); "250 km/h" → null.
   function parseKm(v) {
-    if (typeof v === "number") return fin(Math.round(v));
+    if (typeof v === "number") return amount(v) === null ? null : fin(Math.round(v));
     if (typeof v !== "string") return null;
     const low = clean(v).toLowerCase();
     const t = findNumber(low, (n) => isKm(low, n)) || (low.includes("km") ? null : findNumber(low, () => true));
@@ -216,7 +224,7 @@ globalThis.CarifyListing = (function () {
 
   // "476 PS (350 kW)" → 476, "350 kW" → 476, "150 ch" / "150 CV" / "300 hp" → PS; a bare number is PS.
   function parsePower(v) {
-    if (typeof v === "number") return fin(Math.round(v));
+    if (typeof v === "number") return amount(v) === null ? null : fin(Math.round(v));
     if (typeof v !== "string") return null;
     const low = clean(v).toLowerCase();
     const ps = findNumber(low, (t) => PS_UNITS.has(unitAfter(low, t.end).word));
@@ -360,10 +368,25 @@ globalThis.CarifyListing = (function () {
   const PRICE_SKIP = /neupreis|katalog|leasing|monat|mtl|rate|\/mt/;
   // "Preis auf Anfrage": the label has no value, so the next line is not one either.
   const ON_REQUEST = /anfrage|vereinbarung|demande|requête|richiesta|request/;
-  // VAT markers; the first one on a line counts. Group 1 = excl. VAT (A3 item 21), else incl. VAT,
-  // so "CHF 41'900 inkl. MwSt (CHF 38'760 exkl. MwSt)" stays incl.
-  const VAT_MARK =
-    /(exkl|excl|zzgl|ohne ?mwst|hors ?tva|\bht\b|iva ?esclusa|netto)|in[ck]l[a-z]{0,6}[^a-z]{0,8}(?:mwst|mehrwertsteuer|tva|vat|iva)|(?:mwst|tva|vat|iva) ?(?:inkl|incl|compr)|\bttc\b|brutto/;
+  // VAT markers; the first one on a line counts. Group 1 = excl. VAT, else incl. VAT, so
+  // "CHF 41'900 inkl. MwSt (CHF 38'760 exkl. MwSt)" stays incl. An excl. or incl. word only counts with a
+  // VAT word a few characters later ("exkl. 8.1 % MwSt", "zzgl. gesetzl. MwSt", "exclusive of VAT"), so
+  // "exkl. Überführung" or a trim name like "Exclusive" is no marker. The VAT word may also come first
+  // ("MwSt. exkl.", "IVA esclusa", "TVA incluse"; not "MwSt. Exclusive"). Other excl. forms: "hors TVA",
+  // "HT", "TVA non comprise" and the word "netto" (not "Nettopreis" or "Netto-Preis": often a discounted
+  // price incl. VAT).
+  const VAT_WORDS = "(?:mwst|mehrwertsteuer|ust|tva|vat|iva)";
+  const VAT_WORD = VAT_WORDS + "(?![a-zà-ÿ])";
+  // Between the two words: digits, signs and spaces, plus at most two filler words.
+  const VAT_GAP = "[^a-zà-ÿ]{0,12}(?:(?:gesetzl[a-zà-ÿ]{0,6}|der|die|of|the|la|l)\\.?[^a-zà-ÿ]{1,6}){0,2}";
+  const VAT_MARK = new RegExp(
+    "(?:^|[^a-zà-ÿ])(?:(" +
+      "(?:ex[kc]l[a-zà-ÿ]{0,6}|escl[a-zà-ÿ]{0,4}|zzgl|zuz(?:ü|ue)gl[a-zà-ÿ]{0,4}|ohne|plus|più|\\+)" + VAT_GAP + VAT_WORD +
+      "|" + VAT_WORDS + "\\.? ?(?:ex[kc]l(?![a-zà-ÿ])|excluded|escl(?:us[ao])?(?![a-zà-ÿ]))|(?:tva|iva) non (?:compr|incl)" +
+      "|hors[ -]?tva(?![a-zà-ÿ])|ht(?![a-zà-ÿ])|netto(?![a-zà-ÿ-])" +
+      ")|(?:in[ck]l|compr)[a-zà-ÿ]{0,6}" + VAT_GAP + VAT_WORD +
+      "|" + VAT_WORDS + "\\.? ?(?:inkl|incl|compr|inbegr)|ttc(?![a-zà-ÿ])|brutto)"
+  );
   const FALLBACK_PRICE_SKIP = /neu|katalog|leasing|monat|mtl|\/mt|rate|(?:^|[^a-zà-ÿ])ab |sparen|statt|versicherung|garantie/;
   const FALLBACK_KM_SKIP = /km\/h|\/100|[a-zà-ÿ] 100 ?km|kwh|reichweite|range|autonomie|autonomia|wltp|bis|garantie|garanzia|guarantee|warranty|service|wartung|intervall/;
   // Warranty, inspection, availability or posting dates are not the first registration.
@@ -1106,7 +1129,7 @@ globalThis.CarifyListing = (function () {
     } catch (err) {
       // keep the raw segment
     }
-    return out.toLowerCase().replace(/[\s\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+/g, "-");
+    return out.toLowerCase().replace(/[\s\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]+/gu, "-");
   }
 
   // Listing link → { host, make?, model? }. Make and model only for AutoScout24 / Autolina links;

@@ -6,6 +6,7 @@
 globalThis.CarifyModel = (function () {
   const F = globalThis.CarifyFormat;
   const D = globalThis.CarifyDefaults;
+  const P = globalThis.CarifyPricing;
 
   const TYPES = ["offer", "contract"];
   // new = Auto-Abo Vertrag, adjustment = re-issued contract with changed terms,
@@ -88,6 +89,10 @@ globalThis.CarifyModel = (function () {
     b.referenceLogos = b.referenceLogos.filter((x) => typeof x === "string");
     b.references = b.references.filter((x) => typeof x === "string");
     b.badges = b.badges.filter(isObj).map((x) => ({ type: str(x.type), label: str(x.label), value: str(x.value), image: str(x.image) }));
+    // Preisschätzung: the merge copied lists (margins, terms, km options) whole and let null or
+    // out-of-range numbers through. normalizeParams keeps every valid value (and example, label,
+    // importedAt) and puts the example value back for the rest. It never throws.
+    base.pricing = P.normalizeParams(base.pricing);
     return base;
   }
 
@@ -108,6 +113,30 @@ globalThis.CarifyModel = (function () {
 
   function designPackage(settings) {
     return { schema: DESIGN_SCHEMA, label: settings.label || "", branding: clone(settings.branding) };
+  }
+
+  // The Preisschätzung calculation (margins, cost rates, insurance) is a file of its own, schema
+  // "carify-preisschaetzung/1". It replaces settings.pricing only and is checked strictly: a file
+  // with unknown, missing or out-of-range values is refused as a whole, nothing is corrected silently.
+  function isPricingPackage(data) {
+    return isObj(data) && typeof data.schema === "string" && data.schema.startsWith("carify-preisschaetzung/");
+  }
+
+  // -> { ok, settings, count, error }. ok: a copy of the settings with the new calculation, stamped
+  // with todayIso ("" unless it is a real "YYYY-MM-DD"), count = values read, error "". Not ok: the
+  // same settings object, count 0 and the reason from CarifyPricing.parsePackage. Inputs never change.
+  function mergePricing(settings, pkg, todayIso) {
+    const parsed = P.parsePackage(pkg);
+    if (!parsed.ok) return { ok: false, settings, count: 0, error: parsed.error };
+    const next = clone(settings);
+    // Checked like on every load, so the stored calculation comes back unchanged.
+    next.pricing = P.normalizeParams({ ...parsed.params, importedAt: todayIso });
+    return { ok: true, settings: next, count: parsed.count, error: "" };
+  }
+
+  // Export file of the calculation: no example flag, no import date (see CarifyPricing.toPackage).
+  function pricingPackage(settings) {
+    return P.toPackage(settings?.pricing);
   }
 
   // Texts for a language, falling back to German and then to the built-in defaults for keys
@@ -788,6 +817,9 @@ globalThis.CarifyModel = (function () {
     isDesignPackage,
     mergeDesign,
     designPackage,
+    isPricingPackage,
+    mergePricing,
+    pricingPackage,
     texts,
     newDocument,
     newVehicle,
