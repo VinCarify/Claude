@@ -11,7 +11,9 @@ globalThis.CarifyListing = (function () {
   const PAYLOAD_VERSION = 1;
   const MAX_TEXT = 200000; // characters of pasted text or of an encoded payload
   const MAX_URL = 2000;
+  const MAX_DEPTH = 12; // nesting levels kept from a decoded payload
   const KW_TO_PS = 1.35962;
+  const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
   // ---------------------------------------------------------------------------
   // Small helpers
@@ -23,10 +25,19 @@ globalThis.CarifyListing = (function () {
   const pad2 = (n) => String(n).padStart(2, "0");
   const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
   const isLetter = (ch) => ch !== undefined && /[a-zà-ÿœ]/.test(ch);
+  // Finite number or null; -0 becomes 0.
+  const fin = (n) => (Number.isFinite(n) ? (n === 0 ? 0 : n) : null);
 
   function isDigit(s, i) {
     const c = s.charCodeAt(i);
     return c >= 48 && c <= 57;
+  }
+
+  // At most `max` characters, without a dangling half of an emoji (surrogate pair).
+  function cut(s, max) {
+    const out = s.slice(0, max);
+    const last = out.charCodeAt(out.length - 1);
+    return last >= 0xd800 && last <= 0xdbff ? out.slice(0, -1) : out;
   }
 
   // Special spaces → " ", typographic apostrophes → "'", invisible characters removed.
@@ -40,14 +51,15 @@ globalThis.CarifyListing = (function () {
   // One trimmed line of at most `max` characters from untrusted data ("" for non-strings).
   function shortText(v, max) {
     if (typeof v !== "string") return "";
-    return clean(v.slice(0, max + 50)).replace(/\s+/g, " ").trim().slice(0, max).trim();
+    return cut(clean(cut(v, max + 50)).replace(/\s+/g, " ").trim(), max).trim();
   }
 
-  // "" or an https URL (no spaces, no user info, at most 2000 characters).
+  // "" or an https URL (no spaces, control or invisible characters, no user info, at most 2000
+  // characters). The scheme is written in lower case.
   function safeUrl(v) {
     if (typeof v !== "string") return "";
     const s = v.trim();
-    if (s.length > MAX_URL || /[\s\u0000-\u001f\u007f\\]/.test(s)) return "";
+    if (s.length > MAX_URL || /[\s\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\\]/.test(s)) return "";
     if (!/^https:\/\/[a-z0-9.-]{1,253}(?::\d{1,5})?(?:[/?#]|$)/i.test(s)) return "";
     return "https://" + s.slice(8);
   }
@@ -111,7 +123,10 @@ globalThis.CarifyListing = (function () {
     return CURRENCY_BEFORE.test(low.slice(Math.max(0, t.start - 8), t.start)) || CURRENCY_AFTER.test(low.slice(t.end, t.end + 10));
   }
 
-  const currencyAmount = (low, min) => findNumber(low, (t) => t.value >= min && nearCurrency(low, t));
+  function currencyAmount(low, min) {
+    if (!low.includes("chf") && !low.includes("fr")) return null; // quick exit for most lines
+    return findNumber(low, (t) => t.value >= min && nearCurrency(low, t));
+  }
 
   const KM_UNITS = new Set(["km", "kilometer", "kilometre", "kilometres", "kilomètres", "chilometri"]);
 
@@ -122,12 +137,12 @@ globalThis.CarifyListing = (function () {
 
   // Numbers or plain numeric strings ("47900", "47'900", "47900.00") from untrusted data.
   function num(v) {
-    if (typeof v === "number") return Number.isFinite(v) ? v : null;
+    if (typeof v === "number") return fin(v);
     if (typeof v !== "string" || v.length > 40) return null;
     const s = clean(v).trim();
     if (!isDigit(s, 0)) return null;
     const t = readNumber(s, 0);
-    return t.end === s.length && Number.isFinite(t.value) ? t.value : null;
+    return t.end === s.length ? fin(t.value) : null;
   }
 
   // ---------------------------------------------------------------------------
@@ -136,20 +151,20 @@ globalThis.CarifyListing = (function () {
 
   // "CHF 64'900.–", "Fr. 64 900.-", "64.900", "64'900 CHF" → 64900. Prefers an amount next to CHF/Fr.
   function parseChf(v) {
-    if (typeof v === "number") return Number.isFinite(v) ? v : null;
+    if (typeof v === "number") return fin(v);
     if (typeof v !== "string") return null;
     const low = clean(v).toLowerCase();
     const t = currencyAmount(low, 0) || findNumber(low, () => true);
-    return t && Number.isFinite(t.value) ? t.value : null;
+    return t ? fin(t.value) : null;
   }
 
   // "77'100 km" → 77100. Without a km unit the first number counts ("77100"); "250 km/h" → null.
   function parseKm(v) {
-    if (typeof v === "number") return Number.isFinite(v) ? Math.round(v) : null;
+    if (typeof v === "number") return fin(Math.round(v));
     if (typeof v !== "string") return null;
     const low = clean(v).toLowerCase();
     const t = findNumber(low, (n) => isKm(low, n)) || (low.includes("km") ? null : findNumber(low, () => true));
-    return t && Number.isFinite(t.value) ? Math.round(t.value) : null;
+    return t ? fin(Math.round(t.value)) : null;
   }
 
   const MONTHS = new Map();
@@ -201,16 +216,16 @@ globalThis.CarifyListing = (function () {
 
   // "476 PS (350 kW)" → 476, "350 kW" → 476, "150 ch" / "150 CV" / "300 hp" → PS; a bare number is PS.
   function parsePower(v) {
-    if (typeof v === "number") return Number.isFinite(v) ? Math.round(v) : null;
+    if (typeof v === "number") return fin(Math.round(v));
     if (typeof v !== "string") return null;
     const low = clean(v).toLowerCase();
     const ps = findNumber(low, (t) => PS_UNITS.has(unitAfter(low, t.end).word));
-    if (ps) return Number.isFinite(ps.value) ? Math.round(ps.value) : null;
+    if (ps) return fin(Math.round(ps.value));
     const kw = findNumber(low, (t) => unitAfter(low, t.end).word === "kw");
-    if (kw) return Number.isFinite(kw.value) ? Math.round(kw.value * KW_TO_PS) : null;
+    if (kw) return fin(Math.round(kw.value * KW_TO_PS));
     if (/[a-zà-ÿ]/.test(low)) return null; // "77 kWh" is not a power
     const bare = findNumber(low, () => true);
-    return bare && Number.isFinite(bare.value) ? Math.round(bare.value) : null;
+    return bare ? fin(Math.round(bare.value)) : null;
   }
 
   // Treibstoff → "petrol" | "diesel" | "hybrid" | "phev" | "electric" | "gas" | "other" | null.
@@ -293,7 +308,8 @@ globalThis.CarifyListing = (function () {
   const BRAND_SLUGS = new Map([...BRAND_ALIAS].map(([alias, brand]) => [slug(alias), brand]));
 
   // "PORSCHE Taycan 4S" → { make: "Porsche", model: "Taycan 4S", title: "Porsche Taycan 4S" }.
-  function brandOf(line) {
+  function brandOf(value) {
+    const line = cut(value, 200); // keeps the regexes below cheap
     const m = BRAND_RE.exec(line.toLowerCase());
     if (!m || line.slice(0, m[0].length).toLowerCase() !== m[0]) return null;
     const brand = BRAND_ALIAS.get(m[0]);
@@ -303,8 +319,8 @@ globalThis.CarifyListing = (function () {
     rest = (brand.keep ? `${brand.keep} ${rest}` : rest).trim();
     return {
       make: brand.name,
-      model: rest.slice(0, 80).trim(),
-      title: `${brand.name} ${rest}`.slice(0, 120).trim(),
+      model: cut(rest, 80).trim(),
+      title: cut(`${brand.name} ${rest}`, 120).trim(),
     };
   }
 
@@ -314,7 +330,11 @@ globalThis.CarifyListing = (function () {
 
   // Labels (lower case) per vehicle field; value = rest of the line or the next line.
   const LABELS = {
-    firstReg: ["erstzulassung", "1. inverkehrsetzung", "1.inverkehrsetzung", "inverkehrsetzung", "erste zulassung", "mise en circulation", "1re mise en circulation", "1ère mise en circulation", "première mise en circulation", "immatricolazione", "prima immatricolazione", "first registration"],
+    firstReg: [
+      "erstzulassung", "1. inverkehrsetzung", "1.inverkehrsetzung", "inverkehrsetzung", "erste zulassung",
+      "mise en circulation", "1re mise en circulation", "1ère mise en circulation", "première mise en circulation",
+      "immatricolazione", "prima immatricolazione", "first registration",
+    ],
     km: ["kilometer", "kilometerstand", "km-stand", "laufleistung", "kilométrage", "kilometrage", "chilometraggio", "mileage"],
     ps: ["leistung", "motorleistung", "puissance", "potenza", "power"],
     fuel: ["treibstoff", "kraftstoff", "treibstoffart", "antriebsart", "motorart", "carburant", "carburante", "fuel", "fuel type"],
@@ -338,41 +358,87 @@ globalThis.CarifyListing = (function () {
   }
 
   const PRICE_SKIP = /neupreis|katalog|leasing|monat|mtl|rate|\/mt/;
-  const VAT_EXCL = /exkl|excl|zzgl|ohne ?mwst|hors ?tva|\bht\b|iva ?esclusa|netto/;
+  // "Preis auf Anfrage": the label has no value, so the next line is not one either.
+  const ON_REQUEST = /anfrage|vereinbarung|demande|requête|richiesta|request/;
+  // VAT markers; the first one on a line counts. Group 1 = excl. VAT (A3 item 21), else incl. VAT,
+  // so "CHF 41'900 inkl. MwSt (CHF 38'760 exkl. MwSt)" stays incl.
+  const VAT_MARK =
+    /(exkl|excl|zzgl|ohne ?mwst|hors ?tva|\bht\b|iva ?esclusa|netto)|in[ck]l[a-z]{0,6}[^a-z]{0,8}(?:mwst|mehrwertsteuer|tva|vat|iva)|(?:mwst|tva|vat|iva) ?(?:inkl|incl|compr)|\bttc\b|brutto/;
   const FALLBACK_PRICE_SKIP = /neu|katalog|leasing|monat|mtl|\/mt|rate|(?:^|[^a-zà-ÿ])ab |sparen|statt|versicherung|garantie/;
   const FALLBACK_KM_SKIP = /km\/h|\/100|[a-zà-ÿ] 100 ?km|kwh|reichweite|range|autonomie|autonomia|wltp|bis|garantie|garanzia|guarantee|warranty|service|wartung|intervall/;
-  const FALLBACK_REG_SKIP = /garantie|garanzia|guarantee|warranty|mfk|expertise|service|wartung|gültig|valable|valid|bis|jusqu|fino|prochaine|nächste|verfügbar|lieferbar|available|disponib|inseriert|aktualisiert|publi/;
+  // Warranty, inspection, availability or posting dates are not the first registration.
+  const FALLBACK_REG_SKIP = new RegExp(
+    "garantie|garanzia|guarantee|warranty|mfk|expertise|service|wartung|gültig|valable|valid|bis|jusqu|fino|" +
+      "prochaine|nächste|verfügbar|lieferbar|available|disponib|inseriert|aktualisiert|publi"
+  );
   const FALLBACK_POWER_SKIP = /lade|charg|ricaric|batter|akku|kwh|wallbox|fiscal|kapazit|capacit/;
   // Whole lines that are only a fuel or a gearbox ("Elektro", "Plug-in-Hybrid (Benzin/Elektro)", "Automat").
-  const FUEL_WORDS = new Set("benzin diesel elektro elektrisch hybrid plug in mild voll vollhybrid erdgas cng lpg gas essence électrique electrique hybride rechargeable benzina elettrica elettrico ibrido ibrida metano gpl petrol electric gasoline wasserstoff hydrogen hydrogène idrogeno bleifrei super".split(" "));
-  const GEARBOX_LINES = new Set(["automat", "automatik", "automatikgetriebe", "automatisch", "automatique", "boîte automatique", "automatico", "cambio automatico", "automatic", "schaltgetriebe", "manuell", "manuelle", "boîte manuelle", "manuale", "cambio manuale", "manual", "handschaltung"]);
+  const FUEL_HINT = /benzin|diesel|elektr|lectri|elettric|hybri|ibrid|plug|gas|essence|petrol|metano|gpl|cng|lpg|hydrog|idrog|wasserstoff|super|bleifrei/;
+  const FUEL_WORDS = new Set(
+    (
+      "benzin diesel elektro elektrisch hybrid plug in mild voll vollhybrid erdgas cng lpg gas essence électrique electrique " +
+      "hybride rechargeable benzina elettrica elettrico ibrido ibrida metano gpl petrol electric gasoline wasserstoff hydrogen " +
+      "hydrogène idrogeno bleifrei super"
+    ).split(" ")
+  );
+  const GEARBOX_LINES = new Set([
+    "automat", "automatik", "automatikgetriebe", "automatisch", "automatique", "boîte automatique", "automatico",
+    "cambio automatico", "automatic", "schaltgetriebe", "manuell", "manuelle", "boîte manuelle", "manuale",
+    "cambio manuale", "manual", "handschaltung",
+  ]);
   // Headings of "similar listings" blocks: everything from there on belongs to other cars.
-  const SIMILAR = ["ähnliche fahrzeuge", "ähnliche inserate", "das könnte dich auch interessieren", "das könnte sie auch interessieren", "weitere fahrzeuge", "annonces similaires", "véhicules similaires", "annunci simili", "veicoli simili", "similar listings", "similar vehicles"];
-
-  const RANGES = [
-    ["price", 1000, 2000000, "Preis unplausibel – bitte prüfen."],
-    ["newPrice", 1000, 2000000, "Neupreis unplausibel – bitte prüfen."],
-    ["km", 0, 1000000, "Kilometerstand unplausibel – bitte prüfen."],
-    ["ps", 20, 2000, "Leistung unplausibel – bitte prüfen."],
+  const SIMILAR = [
+    "ähnliche fahrzeuge", "ähnliche inserate", "das könnte dich auch interessieren", "das könnte sie auch interessieren",
+    "weitere fahrzeuge", "annonces similaires", "véhicules similaires", "annunci simili", "veicoli simili",
+    "similar listings", "similar vehicles",
   ];
+
+  // Plausible values (A2); others are dropped with the warning "<field>Dropped".
+  const RANGES = { price: [1000, 2000000], newPrice: [1000, 2000000], km: [0, 1000000], ps: [20, 2000] };
+  const CHECKED = ["price", "newPrice", "km", "ps", "firstReg"];
+
+  function plausibleValue(field, v) {
+    if (field === "firstReg") {
+      const year = Number(v.slice(0, 4));
+      return year >= 1990 && year <= new Date().getFullYear() + 1;
+    }
+    const range = CHECKED.includes(field) ? RANGES[field] : null;
+    return !range || (Number.isFinite(v) && v >= range[0] && v <= range[1]);
+  }
+
+  // Warnings per code: [level, field, text]. "fix" = check or complete the field, "info" = hint.
+  const WARNINGS = {
+    priceDropped: ["fix", "price", "Preis unplausibel – bitte prüfen."],
+    newPriceDropped: ["fix", "newPrice", "Neupreis unplausibel – bitte prüfen."],
+    kmDropped: ["fix", "km", "Kilometerstand unplausibel – bitte prüfen."],
+    psDropped: ["fix", "ps", "Leistung unplausibel – bitte prüfen."],
+    firstRegDropped: ["fix", "firstReg", "Erstzulassung unplausibel – bitte prüfen."],
+    textTruncated: ["info", "", "Text sehr lang – nur der Anfang wurde gelesen."],
+  };
+
+  function warning(code) {
+    const [level, field, text] = WARNINGS[code];
+    return { code, field, level, text };
+  }
+
   const FIELDS = ["title", "make", "model", "isNew", "firstReg", "km", "ps", "fuel", "gearbox", "price", "priceVatExcl", "newPrice"];
 
   function toLines(text) {
     const lines = [];
     for (const raw of clean(text).split(/\r\n|[\r\n\u0085\u2028\u2029]/)) {
-      const line = raw.replace(/ {2,}/g, " ").trim();
+      const line = (raw.includes("  ") ? raw.replace(/ {2,}/g, " ") : raw).trim();
       if (line) lines.push(line);
     }
     return lines;
   }
 
   // Index of the first "similar listings" heading that follows a price or label line.
-  function similarStart(lows) {
+  function similarStart(lows, labels) {
     let anchor = false;
     for (let i = 0; i < lows.length; i += 1) {
       const low = lows[i];
       if (anchor && SIMILAR.some((p) => low.startsWith(p))) return i;
-      if (!anchor && (labelOf(low) || currencyAmount(low, 0))) anchor = true;
+      if (!anchor && (labels[i] || currencyAmount(low, 0))) anchor = true;
     }
     return lows.length;
   }
@@ -404,33 +470,47 @@ globalThis.CarifyListing = (function () {
     return null;
   }
 
-  // Price line, label line or the line after (when that has no amount of its own) say "exkl. MwSt".
-  function vatExcl(lows, labelAt, valueAt) {
-    if (VAT_EXCL.test(lows[labelAt]) || VAT_EXCL.test(lows[valueAt])) return true;
-    const next = lows[valueAt + 1];
-    return next !== undefined && !currencyAmount(next, 0) && VAT_EXCL.test(next);
+  // First VAT marker of a line: true = excl. VAT, false = incl. VAT, null = none.
+  function vatMark(low) {
+    const m = low === undefined ? null : VAT_MARK.exec(low);
+    return m ? m[1] !== undefined : null;
   }
 
-  // "Label value", "Label: value" or the label alone with the value on the next line. First hit wins.
-  function labelled(lines, lows) {
+  // Label line, then price line, then (when it has no amount of its own) the line after.
+  function vatExcl(lows, labelAt, valueAt) {
+    const mark = vatMark(lows[labelAt]) ?? vatMark(lows[valueAt]);
+    if (mark !== null) return mark;
+    const next = lows[valueAt + 1];
+    return next !== undefined && !currencyAmount(next, 0) && vatMark(next) === true;
+  }
+
+  // "Label value", "Label: value" or the label alone with the value on the next line. The first
+  // plausible value wins; implausible ones are noted in `dropped` and the search goes on.
+  function labelled(lines, lows, labels, dropped) {
     const hits = {};
     for (let i = 0; i < lines.length; i += 1) {
-      const label = labelOf(lows[i]);
+      const label = labels[i];
       if (!label || hits[label.field] !== undefined) continue;
       const field = label.field;
       const after = lines[i].slice(label.len);
       const rest = after.replace(/^[\s:*]+/, "");
       // "Model Y" is a name, "Modell: Y" a label
       if ((field === "make" || field === "model") && rest && !/^ ?:/.test(after)) continue;
+      // "Puissance fiscale" is a tax class, not the engine power
+      if (field === "ps" && lows[i].includes("fiscal")) continue;
       let at = i;
       const qualifierOnly = /^\([^)\d]{0,30}\)$/.test(rest) || (NUMERIC.has(field) && rest.length <= 30 && !/\d/.test(rest));
       if (!rest || qualifierOnly) {
-        if (i + 1 >= lines.length || labelOf(lows[i + 1])) continue;
+        if (ON_REQUEST.test(lows[i]) || i + 1 >= lines.length || labels[i + 1]) continue;
         at = i + 1;
       }
       if (field === "price" && (PRICE_SKIP.test(lows[i]) || PRICE_SKIP.test(lows[at]))) continue;
       const value = parseField(field, at === i ? rest : lines[at]);
       if (value === null) continue;
+      if (!plausibleValue(field, value)) {
+        dropped.add(field);
+        continue;
+      }
       hits[field] = value;
       if (field === "price") hits.priceVatExcl = vatExcl(lows, i, at);
     }
@@ -452,7 +532,7 @@ globalThis.CarifyListing = (function () {
     }
     if (hits.km === undefined) {
       for (const low of lows) {
-        if (FALLBACK_KM_SKIP.test(low)) continue;
+        if (!/km|kilom|chilom/.test(low) || FALLBACK_KM_SKIP.test(low)) continue;
         const t = findNumber(low, (n) => isKm(low, n));
         if (t) {
           hits.km = Math.round(t.value);
@@ -471,20 +551,22 @@ globalThis.CarifyListing = (function () {
       }
     }
     if (hits.ps === undefined) {
-      const scan = (accept, factor) => {
+      const scan = (hint, accept, factor) => {
         for (const low of lows) {
-          const t = FALLBACK_POWER_SKIP.test(low) ? null : findNumber(low, (n) => accept(unitAfter(low, n.end).word));
+          if (!hint.test(low) || FALLBACK_POWER_SKIP.test(low)) continue;
+          const t = findNumber(low, (n) => accept(unitAfter(low, n.end).word));
           if (t) return Math.round(t.value * factor);
         }
         return undefined;
       };
-      const ps = scan((unit) => PS_UNITS.has(unit), 1);
-      hits.ps = ps !== undefined ? ps : scan((unit) => unit === "kw", KW_TO_PS);
+      const ps = scan(/\d ?(?:ps|ch|cv|hp|bhp)(?![a-zà-ÿ])/, (unit) => PS_UNITS.has(unit), 1);
+      hits.ps = ps !== undefined ? ps : scan(/\d ?kw(?![a-zà-ÿ])/, (unit) => unit === "kw", KW_TO_PS);
       if (hits.ps === undefined) delete hits.ps;
     }
     if (hits.fuel === undefined) {
       for (const low of lows) {
-        if (low.length > 40 || !low.split(/[\s()/,+-]+/).every((w) => !w || FUEL_WORDS.has(w))) continue;
+        if (low.length > 40 || !FUEL_HINT.test(low) || !/^[a-zà-ÿ()/,+ -]+$/.test(low)) continue;
+        if (!low.split(/[\s()/,+-]+/).every((w) => !w || FUEL_WORDS.has(w))) continue;
         const fuel = parseFuel(low);
         if (fuel) {
           hits.fuel = fuel;
@@ -498,31 +580,28 @@ globalThis.CarifyListing = (function () {
     }
   }
 
-  // Out-of-range values are dropped with a warning (the user fills them in by hand).
-  function plausible(hits, warns) {
-    for (const [field, min, max, text] of RANGES) {
-      const v = hits[field];
-      if (v !== undefined && !(Number.isFinite(v) && v >= min && v <= max)) {
+  // Out-of-range values are dropped; a field that stays empty after a drop gets a warning
+  // (the user fills it in by hand).
+  function plausible(hits, warns, dropped) {
+    for (const field of CHECKED) {
+      if (hits[field] !== undefined && !plausibleValue(field, hits[field])) {
         delete hits[field];
-        warns.push({ field, text });
+        dropped.add(field);
       }
-    }
-    if (hits.firstReg !== undefined) {
-      const year = Number(hits.firstReg.slice(0, 4));
-      if (!(year >= 1990 && year <= new Date().getFullYear() + 1)) {
-        delete hits.firstReg;
-        warns.push({ field: "firstReg", text: "Erstzulassung unplausibel – bitte prüfen." });
-      }
+      if (hits[field] === undefined && dropped.has(field)) warns.push(warning(`${field}Dropped`));
     }
     if (hits.price === undefined) delete hits.priceVatExcl;
   }
 
-  // Title: first line that starts with a known brand (lines with only the brand count last).
-  function titleFrom(lines, hits) {
+  // Title: first line of at most 90 characters that starts with a known brand (lines with only the
+  // brand count last).
+  function titleFrom(lines, lows, hits) {
     let named = null;
     let bare = null;
-    for (const line of lines) {
-      const brand = line.length <= 120 ? brandOf(line) : null;
+    for (let i = 0; i < lines.length; i += 1) {
+      const m = lines[i].length <= 90 ? BRAND_RE.exec(lows[i]) : null;
+      if (!m || (bare && m[0].length === lows[i].length)) continue;
+      const brand = brandOf(lines[i]);
       if (!brand) continue;
       if (brand.model) {
         named = brand;
@@ -534,25 +613,27 @@ globalThis.CarifyListing = (function () {
     if (hits.make === undefined && brand) hits.make = brand.make;
     if (hits.model === undefined && named) hits.model = named.model;
     if (named) hits.title = named.title;
-    else if (hits.make !== undefined) hits.title = (hits.model !== undefined ? `${hits.make} ${hits.model}` : hits.make).slice(0, 120);
+    else if (hits.make !== undefined) hits.title = cut(hits.model !== undefined ? `${hits.make} ${hits.model}` : hits.make, 120);
   }
 
   function extract(text) {
     const warns = [];
     let input = text;
     if (input.length > MAX_TEXT) {
-      input = input.slice(0, MAX_TEXT);
-      warns.push({ field: "", text: "Text sehr lang – nur der Anfang wurde gelesen." });
+      input = cut(input, MAX_TEXT);
+      warns.push(warning("textTruncated"));
     }
     const all = toLines(input);
     const allLows = all.map((line) => line.toLowerCase());
-    const end = similarStart(allLows);
+    const allLabels = allLows.map(labelOf);
+    const end = similarStart(allLows, allLabels);
     const lines = all.slice(0, end);
     const lows = allLows.slice(0, end);
-    const hits = labelled(lines, lows);
+    const dropped = new Set();
+    const hits = labelled(lines, lows, allLabels.slice(0, end), dropped);
     fallbacks(lows, hits);
-    plausible(hits, warns);
-    titleFrom(lines, hits);
+    plausible(hits, warns, dropped);
+    titleFrom(lines, lows, hits);
     return { hits, warns };
   }
 
@@ -572,21 +653,22 @@ globalThis.CarifyListing = (function () {
     url: "",
   });
 
-  // found = fields with a value from the listing (priceVatExcl only when true); warnings only for
-  // fields that stayed empty.
+  // found = fields with a value from the listing, in FIELDS order; priceVatExcl comes with every
+  // price (true or false), so taking over all found fields never keeps a stale flag.
+  // Warnings only for fields that stayed empty, each code once.
   function result(hits, warns, url) {
     const vehicle = emptyVehicle();
     const found = [];
     for (const field of FIELDS) {
-      const v = hits[field];
-      if (v === undefined || v === null || v === "" || (field === "priceVatExcl" && v !== true)) continue;
+      const v = field === "priceVatExcl" ? (found.includes("price") ? hits.priceVatExcl === true : undefined) : hits[field];
+      if (v === undefined || v === null || v === "") continue;
       vehicle[field] = v;
       found.push(field);
     }
     vehicle.url = safeUrl(url);
     const warnings = [];
     for (const w of warns) {
-      if ((!w.field || !found.includes(w.field)) && !warnings.includes(w.text)) warnings.push(w.text);
+      if ((!w.field || !found.includes(w.field)) && !warnings.some((x) => x.code === w.code)) warnings.push(w);
     }
     return { vehicle, found, warnings };
   }
@@ -632,11 +714,17 @@ globalThis.CarifyListing = (function () {
     return out;
   }
 
+  // Text of a JSON-LD value: a string, the name of an object, or the first of a list of either.
+  function ldText(v, max) {
+    const x = first(v);
+    return shortText(isObj(x) ? x.name : x, max);
+  }
+
   function ldMake(v) {
-    const name = shortText(isObj(v) ? v.name : first(v), 60);
+    const name = ldText(v, 60);
     if (!name) return "";
     const brand = brandOf(name);
-    return brand ? brand.make : name.slice(0, 40);
+    return brand ? brand.make : cut(name, 40).trim();
   }
 
   function ldCondition(v) {
@@ -667,7 +755,7 @@ globalThis.CarifyListing = (function () {
       value = v.value;
     }
     const km = num(value);
-    return km === null ? null : Math.round(km);
+    return km === null ? null : fin(Math.round(km));
   }
 
   // vehicleEngine(.enginePower): PS/HP/BHP as is, kW converted; PS wins over kW.
@@ -680,31 +768,34 @@ globalThis.CarifyListing = (function () {
         const unit = (shortText(p.unitCode, 20) || shortText(p.unitText, 20)).toUpperCase();
         const value = num(p.value);
         if (value === null) continue;
-        if (unit === "BHP" || unit === "HP" || unit === "PS") return Math.round(value);
-        if ((unit === "KWT" || unit === "KW") && kw === null) kw = Math.round(value * KW_TO_PS);
+        if (unit === "BHP" || unit === "HP" || unit === "PS") return fin(Math.round(value));
+        if ((unit === "KWT" || unit === "KW") && kw === null) kw = fin(Math.round(value * KW_TO_PS));
       }
     }
     return kw;
   }
 
-  function readLd(o, ld) {
+  // Fields of one JSON-LD object; the first plausible value per field wins.
+  function readLd(o, ld, dropped) {
     const type = ldType(o);
     const vehicle = VEHICLE_TYPES.test(type);
     if (!vehicle && !OFFER_TYPE.test(type)) return;
     const set = (field, value) => {
-      if (ld[field] === undefined && value !== null && value !== undefined && value !== "") ld[field] = value;
+      if (ld[field] !== undefined || value === null || value === undefined || value === "") return;
+      if (plausibleValue(field, value)) ld[field] = value;
+      else dropped.add(field);
     };
     set("price", ldPrice(o, type));
     const offer = list(o.offers).find(isObj);
     set("isNew", ldCondition(o.itemCondition) ?? (offer ? ldCondition(offer.itemCondition) : null));
     if (!vehicle) return;
-    set("name", shortText(o.name, 200));
+    set("name", ldText(o.name, 200));
     set("make", ldMake(o.brand) || ldMake(o.manufacturer));
-    set("model", shortText(isObj(o.model) ? o.model.name : o.model, 80));
+    set("model", ldText(o.model, 80));
     set("km", ldKm(o.mileageFromOdometer));
-    set("firstReg", parseMonthYear(shortText(o.dateVehicleFirstRegistered, 40)));
-    set("fuel", parseFuel(shortText(first(o.fuelType), 100)));
-    set("gearbox", parseGearbox(shortText(isObj(o.vehicleTransmission) ? o.vehicleTransmission.name : first(o.vehicleTransmission), 100)));
+    set("firstReg", parseMonthYear(ldText(o.dateVehicleFirstRegistered, 40)));
+    set("fuel", parseFuel(ldText(o.fuelType, 100)));
+    set("gearbox", parseGearbox(ldText(o.vehicleTransmission, 100)));
     set("ps", ldPower(o.vehicleEngine));
   }
 
@@ -729,9 +820,10 @@ globalThis.CarifyListing = (function () {
       if (obj.v !== PAYLOAD_VERSION) return { versionMismatch: true };
       const url = safeUrl(obj.url);
       const ld = {};
-      for (const item of ldItems(obj.ld)) readLd(item, ld);
+      const dropped = new Set();
+      for (const item of ldItems(obj.ld)) readLd(item, ld, dropped);
       const warns = [];
-      plausible(ld, warns);
+      plausible(ld, warns, dropped);
       const fromText = typeof obj.text === "string" ? extract(obj.text) : { hits: {}, warns: [] };
       const t = fromText.hits;
       const nameBrand = ld.name ? brandOf(ld.name) : null;
@@ -745,7 +837,7 @@ globalThis.CarifyListing = (function () {
       if (nameBrand) title = nameBrand.title;
       else if (ld.name) title = make && !ld.name.toLowerCase().startsWith(make.toLowerCase()) ? `${make} ${ld.name}` : ld.name;
       else title = pick(t.title, pageBrand && pageBrand.title, pageTitle, make && model ? `${make} ${model}` : make);
-      const hits = { title: title.slice(0, 120).trim(), make, model };
+      const hits = { title: cut(title, 120).trim(), make, model };
       for (const field of ["isNew", "firstReg", "km", "ps", "fuel", "gearbox", "price", "newPrice"]) {
         hits[field] = ld[field] !== undefined ? ld[field] : t[field];
       }
@@ -856,6 +948,19 @@ globalThis.CarifyListing = (function () {
     return bytes;
   }
 
+  // Copy of parsed JSON: "__proto__" & co. are dropped and containers nested deeper than
+  // MAX_DEPTH become null, so the result can be cloned, merged or stringified safely.
+  function adopt(v, depth) {
+    if (v === null || typeof v !== "object") return v;
+    if (depth >= MAX_DEPTH) return null;
+    if (Array.isArray(v)) return v.map((x) => adopt(x, depth + 1));
+    const out = {};
+    for (const key of Object.keys(v)) {
+      if (!UNSAFE_KEYS.has(key)) out[key] = adopt(v[key], depth + 1);
+    }
+    return out;
+  }
+
   // Object → base64url(UTF-8 JSON); "" when it cannot be serialised.
   function encodePayload(obj) {
     try {
@@ -876,7 +981,7 @@ globalThis.CarifyListing = (function () {
       const bytes = s ? base64Decode(s) : null;
       const json = bytes ? utf8Decode(bytes) : null;
       if (!json) return null;
-      const obj = JSON.parse(json);
+      const obj = adopt(JSON.parse(json), 0);
       return isObj(obj) ? obj : null;
     } catch (err) {
       return null;
@@ -889,18 +994,20 @@ globalThis.CarifyListing = (function () {
 
   // Runs on the listing page in the user's browser and is serialised with Function.prototype.toString,
   // so it must not use anything from this module. It collects schema.org JSON-LD (vehicle keys only,
-  // depth ≤ 3, ≤ 10 objects), the visible text, the page title and the URL, then opens the app with
-  // "#preis=<base64url(JSON)>". No network requests and no injected scripts.
+  // depth ≤ 4, ≤ 10 objects), the visible text, the page title and the URL, then opens the app with
+  // "#preis=<base64url(JSON)>". The JSON-LD is left out when the hash would get longer than the app
+  // reads (200'000 characters). No network requests and no injected scripts.
   function collectListing(app) {
     try {
       var types = /Car|Vehicle|Product|Offer|Motorcycle|MotorizedBicycle/;
-      var topKeys = ["@type", "name", "brand", "manufacturer", "model", "offers", "price", "priceCurrency", "mileageFromOdometer", "dateVehicleFirstRegistered", "productionDate", "vehicleModelDate", "fuelType", "vehicleEngine", "vehicleTransmission", "itemCondition"];
-      var innerKeys = ["@type", "name", "price", "priceCurrency", "itemCondition", "value", "unitCode", "unitText", "enginePower"];
+      var topKeys = ("@type name brand manufacturer model offers price priceCurrency mileageFromOdometer dateVehicleFirstRegistered " +
+        "productionDate vehicleModelDate fuelType vehicleEngine vehicleTransmission itemCondition").split(" ");
+      var innerKeys = "@type name price priceCurrency itemCondition value unitCode unitText enginePower".split(" ");
       var ld = [];
       var copy = function (v, keys, depth) {
         if (typeof v === "string") return v.slice(0, 200);
         if (typeof v === "number" || typeof v === "boolean") return v;
-        if (!v || typeof v !== "object" || depth > 3) return null;
+        if (!v || typeof v !== "object" || depth > 4) return null;
         if (Array.isArray(v)) {
           return v.slice(0, 5).map(function (x) {
             return copy(x, innerKeys, depth + 1);
@@ -937,15 +1044,23 @@ globalThis.CarifyListing = (function () {
       }
       var href = String(location.href);
       var payload = { v: 1, url: href.length <= 2000 ? href : "", title: String(document.title || "").slice(0, 200), ld: ld, text: kept.join("\n").slice(0, 12000) };
-      var json = JSON.stringify(payload);
-      var bin = "";
-      if (typeof TextEncoder === "function") {
-        var bytes = new TextEncoder().encode(json);
-        for (var k = 0; k < bytes.length; k += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(k, k + 8192));
-      } else {
-        bin = unescape(encodeURIComponent(json));
+      var encode = function (data) {
+        var json = JSON.stringify(data);
+        var bin = "";
+        if (typeof TextEncoder === "function") {
+          var bytes = new TextEncoder().encode(json);
+          for (var k = 0; k < bytes.length; k += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(k, k + 8192));
+        } else {
+          bin = unescape(encodeURIComponent(json));
+        }
+        return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      };
+      var b64 = encode(payload);
+      if (b64.length > 190000) {
+        payload.ld = [];
+        b64 = encode(payload);
       }
-      var target = app + "#preis=" + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      var target = app + "#preis=" + b64;
       var w = window.open(target, "_blank");
       if (!w) location.href = target;
     } catch (e) {
@@ -977,18 +1092,21 @@ globalThis.CarifyListing = (function () {
       if (!brand) continue;
       const rest = tokens.slice(n);
       while (rest.length && /^\d{5,}$/.test(rest[rest.length - 1])) rest.pop();
-      const model = (brand.keep ? [brand.keep] : []).concat(rest.map(capital)).join(" ").slice(0, 80).trim();
+      const model = cut((brand.keep ? [brand.keep] : []).concat(rest.map(capital)).join(" "), 80).trim();
       return model ? { make: brand.name, model } : { make: brand.name };
     }
     return null;
   }
 
+  // Decoded, lower-case path segment; spaces, control and invisible characters become "-".
   function decodeSegment(s) {
+    let out = s;
     try {
-      return decodeURIComponent(s).toLowerCase();
+      out = decodeURIComponent(s);
     } catch (err) {
-      return s.toLowerCase();
+      // keep the raw segment
     }
+    return out.toLowerCase().replace(/[\s\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+/g, "-");
   }
 
   // Listing link → { host, make?, model? }. Make and model only for AutoScout24 / Autolina links;

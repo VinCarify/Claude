@@ -10,6 +10,7 @@ const NBSP = String.fromCharCode(0xa0);
 const NARROW = String.fromCharCode(0x202f);
 
 // Invented listings only – never copy real ads, prices or dealer names into tests.
+const TRUNCATED = { code: "textTruncated", field: "", level: "info", text: "Text sehr lang – nur der Anfang wurde gelesen." };
 const EMPTY = { title: "", make: "", model: "", isNew: null, firstReg: "", km: null, ps: null, fuel: "", gearbox: "", price: null, priceVatExcl: false, newPrice: null, url: "" };
 const vehicle = (fields) => ({ ...EMPTY, ...fields });
 
@@ -71,7 +72,7 @@ test("German listing text with labels on their own lines gives the full vehicle"
       url: GERMAN_URL,
     })
   );
-  assert.deepEqual(plain(r.found), ["title", "make", "model", "isNew", "firstReg", "km", "ps", "fuel", "gearbox", "price", "newPrice"]);
+  assert.deepEqual(plain(r.found), ["title", "make", "model", "isNew", "firstReg", "km", "ps", "fuel", "gearbox", "price", "priceVatExcl", "newPrice"]);
   assert.deepEqual(plain(r.warnings), []);
 });
 
@@ -113,7 +114,10 @@ test("French listing text with same-line labels", () => {
   ].join("\n");
   assert.deepEqual(
     plain(L.parseText(text).vehicle),
-    vehicle({ title: "Peugeot 308 SW Allure Test", make: "Peugeot", model: "308 SW Allure Test", isNew: false, firstReg: "2020-09", km: 54300, ps: 150, fuel: "petrol", gearbox: "manual", price: 18450 })
+    vehicle({
+      title: "Peugeot 308 SW Allure Test", make: "Peugeot", model: "308 SW Allure Test", isNew: false, firstReg: "2020-09",
+      km: 54300, ps: 150, fuel: "petrol", gearbox: "manual", price: 18450,
+    })
   );
 });
 
@@ -133,7 +137,10 @@ test("Italian listing text with kW power and automatic gearbox", () => {
   assert.deepEqual(
     plain(L.parseText(text).vehicle),
     // 110 kW × 1.35962 = 149.6 PS
-    vehicle({ title: "Fiat Tipo Station Wagon Prova", make: "Fiat", model: "Tipo Station Wagon Prova", isNew: false, firstReg: "2019-04", km: 88000, ps: 150, fuel: "diesel", gearbox: "automatic", price: 15900 })
+    vehicle({
+      title: "Fiat Tipo Station Wagon Prova", make: "Fiat", model: "Tipo Station Wagon Prova", isNew: false, firstReg: "2019-04",
+      km: 88000, ps: 150, fuel: "diesel", gearbox: "automatic", price: 15900,
+    })
   );
 });
 
@@ -154,14 +161,26 @@ test("Label: value style with a new electric car and a price excluding VAT", () 
   assert.deepEqual(
     plain(r.vehicle),
     // 378 kW × 1.35962 = 513.9 PS; range and consumption lines are not the mileage
-    vehicle({ title: "Tesla Model Y Long Range", make: "Tesla", model: "Model Y Long Range", isNew: true, km: 15, ps: 514, fuel: "electric", gearbox: "automatic", price: 44990, priceVatExcl: true })
+    vehicle({
+      title: "Tesla Model Y Long Range", make: "Tesla", model: "Model Y Long Range", isNew: true, km: 15, ps: 514,
+      fuel: "electric", gearbox: "automatic", price: 44990, priceVatExcl: true,
+    })
   );
   assert.ok(r.found.includes("priceVatExcl"));
   assert.ok(!r.found.includes("firstReg"));
 });
 
 test("Label: value style with a year-only first registration and a manual gearbox", () => {
-  const text = ["Marke: VW", "Modell: Golf Variant Test", "Erstzulassung: 2018", "Kilometerstand: 98'000 km", "Preis: Fr. 17'900.-", "Treibstoff: Diesel", "Getriebe: Schaltgetriebe", "Leistung: 150 PS"].join("\n");
+  const text = [
+    "Marke: VW",
+    "Modell: Golf Variant Test",
+    "Erstzulassung: 2018",
+    "Kilometerstand: 98'000 km",
+    "Preis: Fr. 17'900.-",
+    "Treibstoff: Diesel",
+    "Getriebe: Schaltgetriebe",
+    "Leistung: 150 PS",
+  ].join("\n");
   assert.deepEqual(
     plain(L.parseText(text).vehicle),
     vehicle({ title: "Volkswagen Golf Variant Test", make: "Volkswagen", model: "Golf Variant Test", firstReg: "2018-07", km: 98000, ps: 150, fuel: "diesel", gearbox: "manual", price: 17900 })
@@ -232,7 +251,7 @@ test("parseText never throws and returns an empty result for non-strings", () =>
   assert.equal(L.parseText("CHF 20'000.–", "javascript:alert(1)").vehicle.url, "");
   assert.equal(L.parseText("CHF 20'000.–", `https://example.com/${"a".repeat(2000)}`).vehicle.url, "");
   const long = L.parseText("Opel Astra Test\n".repeat(20000));
-  assert.deepEqual(plain(long.warnings), ["Text sehr lang – nur der Anfang wurde gelesen."]);
+  assert.deepEqual(plain(long.warnings), [TRUNCATED]);
 });
 
 test("parseChf and parseKm read Swiss number formats", () => {
@@ -327,11 +346,11 @@ test("implausible values are dropped with a warning", () => {
   assert.deepEqual(plain(r.vehicle), vehicle({ title: "Opel Astra Test", make: "Opel", model: "Astra Test" }));
   assert.deepEqual(plain(r.found), ["title", "make", "model"]);
   assert.deepEqual(plain(r.warnings), [
-    "Preis unplausibel – bitte prüfen.",
-    "Neupreis unplausibel – bitte prüfen.",
-    "Kilometerstand unplausibel – bitte prüfen.",
-    "Leistung unplausibel – bitte prüfen.",
-    "Erstzulassung unplausibel – bitte prüfen.",
+    { code: "priceDropped", field: "price", level: "fix", text: "Preis unplausibel – bitte prüfen." },
+    { code: "newPriceDropped", field: "newPrice", level: "fix", text: "Neupreis unplausibel – bitte prüfen." },
+    { code: "kmDropped", field: "km", level: "fix", text: "Kilometerstand unplausibel – bitte prüfen." },
+    { code: "psDropped", field: "ps", level: "fix", text: "Leistung unplausibel – bitte prüfen." },
+    { code: "firstRegDropped", field: "firstReg", level: "fix", text: "Erstzulassung unplausibel – bitte prüfen." },
   ]);
 });
 
@@ -395,7 +414,10 @@ test("fromPayload reads JSON-LD first and lets the page text fill the gaps", () 
   assert.deepEqual(
     plain(r.vehicle),
     // 210 kW × 1.35962 = 285.5 PS; km and price come from JSON-LD, first registration and new price from the text
-    vehicle({ title: "Audi Q4 e-tron 45 Muster", make: "Audi", model: "Q4 e-tron", isNew: false, firstReg: "2022-05", km: 21000, ps: 286, fuel: "electric", gearbox: "automatic", price: 47900, newPrice: 64300, url: AUDI_URL })
+    vehicle({
+      title: "Audi Q4 e-tron 45 Muster", make: "Audi", model: "Q4 e-tron", isNew: false, firstReg: "2022-05", km: 21000, ps: 286,
+      fuel: "electric", gearbox: "automatic", price: 47900, newPrice: 64300, url: AUDI_URL,
+    })
   );
   assert.deepEqual(plain(r.warnings), []);
 });
@@ -440,6 +462,14 @@ test("fromPayload rejects other versions and non-objects", () => {
   assert.equal(L.PAYLOAD_VERSION, 1);
 });
 
+const hostileCar = () => ({
+  "@type": "Car",
+  name: "y".repeat(100000),
+  offers: { price: "1e9; alert(1)" },
+  mileageFromOdometer: { value: "12 km" },
+  vehicleEngine: { enginePower: { value: { valueOf: 3 }, unitCode: "PS" } },
+});
+
 test("fromPayload handles hostile payloads", () => {
   let deep = [{ "@type": "Car", name: "Tief Unten" }];
   for (let i = 0; i < 5000; i += 1) deep = [deep];
@@ -447,7 +477,7 @@ test("fromPayload handles hostile payloads", () => {
     v: 1,
     url: "javascript:alert(1)",
     title: "x".repeat(1000000),
-    ld: [deep, ...Array.from({ length: 1000 }, () => ({ "@type": "Car", name: "y".repeat(100000), offers: { price: "1e9; alert(1)" }, mileageFromOdometer: { value: "12 km" }, vehicleEngine: { enginePower: { value: { valueOf: 3 }, unitCode: "PS" } } }))],
+    ld: [deep, ...Array.from({ length: 1000 }, hostileCar)],
     text: "z".repeat(1000000),
   };
   const started = performance.now();
@@ -458,7 +488,7 @@ test("fromPayload handles hostile payloads", () => {
   assert.equal(r.vehicle.price, null);
   assert.equal(r.vehicle.km, null);
   assert.equal(r.vehicle.ps, null);
-  assert.deepEqual(plain(r.warnings), ["Text sehr lang – nur der Anfang wurde gelesen."]);
+  assert.deepEqual(plain(r.warnings), [TRUNCATED]);
   const proto = L.fromPayload(JSON.parse('{"v":1,"__proto__":{"polluted":1},"ld":[{"@type":"Car","__proto__":{"name":"x"},"name":"Opel Test"}]}'));
   assert.equal(proto.vehicle.title, "Opel Test");
   assert.equal({}.polluted, undefined);
@@ -624,6 +654,8 @@ test("parseText stays fast on adversarial input", () => {
     fill("ä".repeat(9) + " 1 "),
     fill("Elektro/"),
     fill(" .,'-"),
+    fill("1\n"),
+    "Marke: BMW x" + fill(" -") + " y CHF 1",
   ];
   for (const input of inputs) {
     const started = performance.now();
@@ -635,4 +667,198 @@ test("parseText stays fast on adversarial input", () => {
   const started = performance.now();
   assert.equal(L.decodePayload(fill("A")), null);
   assert.ok(performance.now() - started < 200);
+});
+
+// Regression tests from the review.
+
+test("numbers never come out as -0", () => {
+  for (const fn of ["parseChf", "parseKm", "parsePower"]) {
+    assert.ok(Object.is(L[fn](-0), 0), fn);
+    assert.equal(L[fn](Infinity), null, fn);
+  }
+  assert.ok(Object.is(L.parseKm(-0.4), 0)); // Math.round(-0.4) is -0
+  assert.ok(Object.is(L.parsePower(-0.2), 0));
+  const r = L.fromPayload(JSON.parse('{"v":1,"ld":[{"@type":"Car","name":"Opel Test","mileageFromOdometer":{"value":-0,"unitCode":"KMT"}}]}'));
+  assert.ok(Object.is(r.vehicle.km, 0));
+});
+
+test("decodePayload drops __proto__ keys and limits the nesting depth", () => {
+  const encode = (json) => Buffer.from(json, "utf8").toString("base64url");
+  const proto = L.decodePayload(encode('{"v":1,"__proto__":{"polluted":1},"constructor":"x","ld":[{"prototype":{},"name":"Opel Test"}]}'));
+  assert.deepEqual(Object.keys(proto), ["v", "ld"]);
+  assert.deepEqual(Object.keys(proto.ld[0]), ["name"]);
+  assert.equal(Object.assign({}, proto).polluted, undefined);
+  // 60'000 levels would overflow the stack when cloned or stringified; deep parts become null
+  const deep = L.decodePayload(encode('{"v":1,"a":' + "[".repeat(60000) + "]".repeat(60000) + "}"));
+  const json = JSON.stringify(deep);
+  assert.ok(json.length < 100, json);
+  assert.ok(json.endsWith("[null]]]]]]]]]]]}"), json);
+  // a real bookmarklet payload stays complete
+  const payload = audiPayload();
+  assert.deepEqual(plain(L.decodePayload(L.encodePayload(payload))), plain(payload));
+});
+
+test("a price on request does not take the next line as the price", () => {
+  const r = L.parseText(["Opel Astra Test", "Preis auf Anfrage", "45'000 km", "03.2020"].join("\n"));
+  assert.equal(r.vehicle.price, null);
+  assert.equal(r.vehicle.km, 45000);
+  assert.equal(L.parseText("Prix sur demande\n12'000 km").vehicle.price, null);
+  // a real amount elsewhere still counts
+  assert.equal(L.parseText("Preis auf Anfrage\n45'000 km\nCHF 23'900.–").vehicle.price, 23900);
+});
+
+test("an implausible labelled value does not block a later plausible one", () => {
+  const r = L.parseText(["Leistung", "2", "Opel Astra Test", "Leistung", "150 PS", "Preis: CHF 500.– Anzahlung", "Preis: CHF 18'900.–"].join("\n"));
+  assert.equal(r.vehicle.ps, 150);
+  assert.equal(r.vehicle.price, 18900);
+  assert.deepEqual(plain(r.warnings), []);
+  // the fiscal horsepower of French listings is not the engine power
+  assert.equal(L.parseText("Puissance fiscale 25 CV\nPuissance 150 ch").vehicle.ps, 150);
+  // nothing plausible at all: the field stays empty and gets one warning
+  const none = L.parseText("Leistung: 5 PS\nLeistung: 3000 PS");
+  assert.equal(none.vehicle.ps, null);
+  assert.deepEqual(plain(none.warnings.map((w) => w.code)), ["psDropped"]);
+});
+
+test("the first VAT marker on the price line decides whether the price is excl. VAT", () => {
+  const vat = (text) => L.parseText(text).vehicle.priceVatExcl;
+  assert.equal(vat("Preis: CHF 41'900.– inkl. MwSt. (CHF 38'760.– exkl. MwSt.)"), false);
+  assert.equal(vat("Preis: CHF 38'760.– exkl. MwSt., inkl. Garantie"), true);
+  assert.equal(vat("Preis (exkl. MwSt)\nCHF 38'760.– inkl. Überführung"), true);
+  assert.equal(vat("CHF 41'900.– TVA incluse"), false);
+  assert.equal(vat("Preis: CHF 41'900.– inklusive MwSt. (exklusive Zubehör)"), false);
+  assert.equal(vat("Price CHF 41'900 including VAT, excluding delivery"), false);
+  assert.equal(vat("Prix CHF 38'760.– HT"), true);
+  assert.equal(vat("Preis: CHF 41'900.–\nzzgl. MwSt."), true);
+  assert.equal(vat("Preis: CHF 41'900.–\ninkl. MwSt."), false);
+});
+
+test("found lists priceVatExcl with every price so a stale flag is never kept", () => {
+  const incl = L.parseText("CHF 41'900.–");
+  assert.deepEqual(plain(incl.found), ["price", "priceVatExcl"]);
+  assert.equal(incl.vehicle.priceVatExcl, false);
+  assert.deepEqual(plain(L.parseText("Preis: CHF 38'760.– exkl. MwSt.").found), ["price", "priceVatExcl"]);
+  assert.deepEqual(plain(L.parseText("Opel Astra Test").found), ["title", "make", "model"]);
+});
+
+test("title lines longer than 90 characters are not used as the title", () => {
+  const long = "BMW X5 xDrive30d Muster mit einer sehr langen Beschreibung, die eher ein Satz als ein Titel ist";
+  assert.ok(long.length > 90);
+  assert.equal(L.parseText(`${long}\nCHF 40'000.–`).vehicle.title, "");
+  assert.equal(L.parseText(`${long}\nBMW X5 Muster\nCHF 40'000.–`).vehicle.title, "BMW X5 Muster");
+  const ninety = "BMW " + "x".repeat(86);
+  assert.equal(L.parseText(ninety).vehicle.title, ninety);
+});
+
+test("titles, models and link hints never end in half an emoji", () => {
+  // the model is cut at 80 characters, right inside the emoji
+  const r = L.parseText("BMW " + "x".repeat(79) + "🚗");
+  assert.equal(r.vehicle.model, "x".repeat(79));
+  const ld = L.fromPayload({ v: 1, ld: [{ "@type": "Car", name: "Opel " + "y".repeat(114) + "🚗" }] });
+  assert.equal(ld.vehicle.title, "Opel " + "y".repeat(114));
+  const hint = L.hintsFromUrl("https://www.autolina.ch/vehicles/bmw-" + "x".repeat(79) + "%F0%9F%9A%97/1");
+  assert.equal(hint.model, "X" + "x".repeat(78));
+});
+
+test("fromPayload reads brand, model, fuel and gearbox given as objects or lists", () => {
+  const r = L.fromPayload({
+    v: 1,
+    ld: [
+      {
+        "@type": "Car",
+        name: "Q4 Muster",
+        brand: [{ "@type": "Brand", name: "AUDI" }],
+        model: { name: "Q4 e-tron" },
+        fuelType: { name: "Elektro" },
+        vehicleTransmission: [{ name: "Automatik" }],
+        dateVehicleFirstRegistered: "2021-03-15",
+        manufacturer: "Ignoriert AG",
+      },
+    ],
+  });
+  assert.deepEqual(
+    plain(r.vehicle),
+    vehicle({ title: "Audi Q4 Muster", make: "Audi", model: "Q4 e-tron", firstReg: "2021-03", fuel: "electric", gearbox: "automatic" })
+  );
+  assert.equal(L.fromPayload({ v: 1, ld: [{ "@type": "Car", name: "Ceed Muster", manufacturer: { name: "Kia" } }] }).vehicle.make, "Kia");
+});
+
+test("fromPayload reads an Offer with itemOffered and unitText, and keeps the excl. VAT flag of the same text price", () => {
+  const r = L.fromPayload({
+    v: 1,
+    ld: [
+      {
+        "@type": "Offer",
+        price: "38760",
+        priceCurrency: "CHF",
+        itemCondition: "https://schema.org/NewCondition",
+        itemOffered: { "@type": "Car", name: "Mazda CX-5 Muster", mileageFromOdometer: { value: "15", unitText: "km" } },
+      },
+    ],
+    text: "CHF 38'760.– exkl. MwSt.",
+  });
+  assert.equal(r.vehicle.price, 38760);
+  assert.equal(r.vehicle.priceVatExcl, true);
+  assert.equal(r.vehicle.isNew, true);
+  assert.equal(r.vehicle.km, 15);
+  assert.equal(r.vehicle.title, "Mazda CX-5 Muster");
+  // a different text price does not lend its flag to the JSON-LD price
+  const other = L.fromPayload({ v: 1, ld: [{ "@type": "Car", name: "Mazda Muster", offers: { price: 41900 } }], text: "CHF 38'760.– exkl. MwSt." });
+  assert.equal(other.vehicle.price, 41900);
+  assert.equal(other.vehicle.priceVatExcl, false);
+});
+
+test("an implausible JSON-LD value makes way for a later object or the page text", () => {
+  const later = L.fromPayload({ v: 1, ld: [{ "@type": "Car", name: "Opel Test", offers: { price: 5 } }, { "@type": "Car", offers: { price: 21900 } }] });
+  assert.equal(later.vehicle.price, 21900);
+  assert.deepEqual(plain(later.warnings), []);
+  const text = L.fromPayload({ v: 1, ld: [{ "@type": "Car", name: "Opel Test", mileageFromOdometer: { value: 5000000 } }], text: "21'000 km" });
+  assert.equal(text.vehicle.km, 21000);
+  assert.deepEqual(plain(text.warnings), []);
+  const none = L.fromPayload({ v: 1, ld: [{ "@type": "Car", name: "Opel Test", offers: { price: 5 }, dateVehicleFirstRegistered: "2099-01" }] });
+  assert.deepEqual(plain(none.warnings), [
+    { code: "priceDropped", field: "price", level: "fix", text: "Preis unplausibel – bitte prüfen." },
+    { code: "firstRegDropped", field: "firstReg", level: "fix", text: "Erstzulassung unplausibel – bitte prüfen." },
+  ]);
+});
+
+test("safeUrl lower-cases the scheme and rejects invisible, bidi and control characters", () => {
+  assert.equal(L.safeUrl("  HTTPS://www.autolina.ch/vehicles/bmw-x5/42  "), "https://www.autolina.ch/vehicles/bmw-x5/42");
+  assert.equal(L.safeUrl("https://www.autolina.ch:443/x?a=1#b"), "https://www.autolina.ch:443/x?a=1#b");
+  for (const bad of ["https://evil.example/\u202ehc.anilotua", "https://a.ch/\u200bx", "https://a.ch/x\u0085", "https://a.ch\\@b.ch/", "https://user:pw@a.ch/", "https://a.ch:80@b.ch/", "https:///x", "ftp://a.ch/"]) {
+    assert.equal(L.safeUrl(bad), "", JSON.stringify(bad));
+  }
+});
+
+test("hintsFromUrl turns encoded control characters in a slug into separators", () => {
+  assert.deepEqual(plain(L.hintsFromUrl("https://www.autolina.ch/vehicles/bmw-x5%0Amuster%00%E2%80%AEx/42")), { host: "www.autolina.ch", make: "BMW", model: "X5 Muster X" });
+  assert.deepEqual(plain(L.hintsFromUrl("HTTPS://WWW.AUTOLINA.CH/vehicles/BMW-X5/1")), { host: "www.autolina.ch", make: "BMW", model: "X5" });
+  assert.deepEqual(plain(L.hintsFromUrl("https://www.autolina.ch./vehicles/bmw-x5/1")), { host: "www.autolina.ch." });
+  // a malformed escape keeps the raw segment and never throws
+  assert.equal(L.hintsFromUrl("https://www.autolina.ch/vehicles/bmw-x5%E0%A4%A/1").make, "BMW");
+});
+
+test("bookmarklet keeps engine power lists and leaves out JSON-LD that would make the link too long", () => {
+  const app = "https://example.netlify.app/";
+  const href = L.bookmarklet(app);
+  const page = { body: "Opel Muster Auto\nCHF 12'900.–\n45'000 km", title: "Opel Muster Auto", href: "https://www.autoscout24.ch/de/d/opel-muster-auto-1234567" };
+  const engine = { "@type": "Car", name: "Opel Muster Auto", vehicleEngine: [{ enginePower: [{ value: 110, unitCode: "KWT" }, { value: 150, unitCode: "BHP" }] }] };
+  const env = fakeBrowser({ ...page, scripts: [JSON.stringify(engine)] });
+  runBookmarklet(href, env);
+  const payload = L.decodePayload(env.opened[0][0].split("#preis=")[1]);
+  assert.deepEqual(plain(payload.ld[0].vehicleEngine), [{ enginePower: [{ value: 110, unitCode: "KWT" }, { value: 150, unitCode: "BHP" }] }]);
+  assert.equal(L.fromPayload(payload).vehicle.ps, 150);
+
+  // ten bloated JSON-LD objects: the hash would exceed what the app reads, so only the text is sent
+  const filler = (ch) => Array(5).fill(ch.repeat(200));
+  const item = { name: filler("b"), value: filler("v"), unitCode: filler("u"), unitText: filler("t"), price: filler("p"), priceCurrency: filler("c"), itemCondition: filler("i") };
+  const bloated = Array.from({ length: 10 }, () => ({ "@type": "Car", brand: Array(5).fill(item) }));
+  const big = fakeBrowser({ ...page, scripts: [JSON.stringify(bloated)] });
+  runBookmarklet(href, big);
+  const target = big.opened[0][0];
+  assert.ok(target.length < 200000, String(target.length));
+  const slim = L.decodePayload(target.split("#preis=")[1]);
+  assert.deepEqual(plain(slim.ld), []);
+  assert.equal(L.fromPayload(slim).vehicle.price, 12900);
+  assert.equal(L.fromPayload(slim).vehicle.km, 45000);
 });

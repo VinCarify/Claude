@@ -77,7 +77,7 @@ globalThis.CarifyPricing = (function () {
     { path: "depreciation.year2", req: true, range: COEF },
     { path: "depreciation.later", req: true, range: COEF },
     { path: "depreciation.kmFactor", req: true, range: COEF },
-    { path: "depreciation.kmScale", req: true, range: [1000, 1000000] },
+    { path: "depreciation.kmScale", req: true, range: [1, 10000000] },
     { path: "depreciation.evPerYear", req: true, range: COEF },
     { path: "depreciation.evBase", req: false, range: [-1, 1] },
     { path: "interestPct", req: true, range: PCT },
@@ -90,7 +90,7 @@ globalThis.CarifyPricing = (function () {
     { path: "oneTime.handover", req: true, range: MONEY },
     { path: "dealerMarkupPct", req: false, range: PCT },
     { path: "insurance.yearly", req: true, range: MONEY },
-    { path: "insurance.pctOfNewPrice", req: true, range: [0, 20] },
+    { path: "insurance.pctOfNewPrice", req: true, range: PCT },
     { path: "depreciationCoveragePct", req: false, range: [0, 150] },
     { path: "kmPerYearTypical", req: false, range: [1000, 100000] },
     { path: "newPriceEstimate.maxAge", req: false, range: [1, 30] },
@@ -112,7 +112,8 @@ globalThis.CarifyPricing = (function () {
 
   const FUELS = ["petrol", "diesel", "hybrid", "phev", "electric", "gas", "other"];
   const PRICE_KEYS = ["pExcl", "pIncl", "fee", "vatShare", "netMargin", "marginPct"];
-  const PART_KEYS = ["depreciation", "interest", "maintenance", "taxes", "oneTime", "markup", "adjust"];
+  const COST_KEYS = ["depreciation", "interest", "maintenance", "taxes", "oneTime", "markup"];
+  const PART_KEYS = COST_KEYS.concat("adjust");
 
   // User-facing texts (Swiss German, du-form).
   const MSG = {
@@ -194,12 +195,11 @@ globalThis.CarifyPricing = (function () {
   }
 
   // 64900, "64900", "64'900", "64’900", "64 900", "CHF 64'900.–", "77'100 km", "3.5", "0,5" -> number;
-  // anything else (and NaN, Infinity) -> null.
+  // anything else (and NaN, Infinity) -> null. trim() and \s also cover NBSP and thin spaces.
   function num(value) {
     if (typeof value === "number") return Number.isFinite(value) ? value + 0 : null;
     if (typeof value !== "string" || value.length > 60) return null;
     let s = value
-      .replace(/[    ]/g, " ")
       .trim()
       .replace(/^(?:CHF|SFr\.?|Fr\.?)\s*/i, "")
       .replace(/\s*(?:CHF|Fr\.?|km|PS)$/i, "")
@@ -239,6 +239,13 @@ globalThis.CarifyPricing = (function () {
   function cleanLabel(value) {
     if (typeof value !== "string") return "";
     return value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+  }
+
+  // "" or an https link (no spaces, no user info, at most 2000 characters), as in CarifyListing.
+  function safeUrl(value) {
+    const s = typeof value === "string" ? value.trim() : "";
+    if (s.length > 2000 || /[\s\u0000-\u001f\u007f\\]/.test(s)) return "";
+    return /^https:\/\/[a-z0-9.-]{1,253}(?::\d{1,5})?(?:[/?#]|$)/i.test(s) ? "https://" + s.slice(8) : "";
   }
 
   const daysIn = (y, m) => new Date(Date.UTC(y, m, 0)).getUTCDate();
@@ -375,7 +382,7 @@ globalThis.CarifyPricing = (function () {
     if (typeof input === "string") {
       if (input.length > 200000) return fail(MSG.notPackage);
       try {
-        data = JSON.parse(input.replace(/^﻿/, ""));
+        data = JSON.parse(input.replace(/^\ufeff/, ""));
       } catch (err) {
         return fail(MSG.notJson);
       }
@@ -576,9 +583,10 @@ globalThis.CarifyPricing = (function () {
       ps: positive(own(raw, "ps"), MAX_PS),
       fuel: fuelOf(own(raw, "fuel")),
       price: positive(own(raw, "price"), MAX_PRICE),
-      newPrice: positive(own(raw, "newPrice"), MAX_PRICE),
+      // No cap here: a new price outside 1'000–2'000'000 is flagged as implausible, not as missing.
+      newPrice: positive(own(raw, "newPrice"), Infinity),
       priceVatExcl: own(raw, "priceVatExcl") === true,
-      url: text("url", 2000),
+      url: safeUrl(own(raw, "url")),
     };
   }
 
@@ -756,20 +764,23 @@ globalThis.CarifyPricing = (function () {
       };
       parts.markup = ((parts.depreciation + parts.interest + parts.maintenance + parts.taxes + parts.oneTime) * p.dealerMarkupPct) / 100;
       const dNet = sumParts(parts);
-      return { term, ratio, endNet, depreciationFull, parts, dNet, dInclProposed: ceilChf(ceilInt(dNet) * (1 + vat)) };
+      const dExcl = ceilInt(dNet);
+      // Waterfall in whole francs: the cost parts add up to the proposed D excl. VAT.
+      const costChf = allocate(COST_KEYS.map((key) => parts[key]), dExcl);
+      return { term, ratio, endNet, depreciationFull, parts, dNet, dExcl, costChf, dInclProposed: ceilChf(dExcl * (1 + vat)) };
     });
 
     // Dealer adjustment: a factor (other km packages) wins over a wish for one term (exact there).
+    // A wish that rounds to 0 is no wish; a wish equal to the proposal changes nothing.
     let factor = 1;
     let requestTerm = null;
+    const wish = opt.requestDIncl === null ? null : round2(opt.requestDIncl);
     if (opt.dealerFactor !== null) factor = opt.dealerFactor;
     else {
       const asked = base.find((b) => b.term === opt.requestTerm);
-      const wish = opt.requestDIncl;
-      // A wish equal to the proposal changes nothing.
-      if (asked && wish !== null && wish > 0 && wish <= MONEY[1] && asked.dInclProposed > 0 && round2(wish) !== asked.dInclProposed) {
+      if (asked && wish > 0 && wish <= MONEY[1] && asked.dInclProposed > 0 && wish !== asked.dInclProposed) {
         requestTerm = asked.term;
-        factor = round2(wish) / asked.dInclProposed;
+        factor = wish / asked.dInclProposed;
       }
     }
 
@@ -778,7 +789,7 @@ globalThis.CarifyPricing = (function () {
       let dExcl;
       let dIncl;
       if (b.term === requestTerm) {
-        dIncl = round2(opt.requestDIncl);
+        dIncl = wish;
         dExcl = round2(dIncl / (1 + vat));
         parts.adjust = dExcl - b.dNet;
       } else {
@@ -786,11 +797,15 @@ globalThis.CarifyPricing = (function () {
         dExcl = ceilInt(sumParts(parts));
         dIncl = ceilChf(dExcl * (1 + vat));
       }
-      const shares = allocate(PART_KEYS.map((key) => parts[key]), dExcl);
+      // The waterfall keeps the proposed cost parts; the adjustment is the difference to dExcl
+      // (whole francs, cents only on the term of a dealer wish).
       const partsChf = {};
       const partsOut = {};
-      PART_KEYS.forEach((key, i) => {
-        partsChf[key] = shares[i];
+      COST_KEYS.forEach((key, i) => {
+        partsChf[key] = b.costChf[i];
+      });
+      partsChf.adjust = round2(dExcl - b.dExcl);
+      PART_KEYS.forEach((key) => {
         partsOut[key] = round2(parts[key]);
       });
       const target = marginFor(b.term, bonusBasis, p);
@@ -847,23 +862,14 @@ globalThis.CarifyPricing = (function () {
 
   const sumParts = (parts) => PART_KEYS.reduce((sum, key) => sum + parts[key], 0);
 
-  // Shares of the parts in whole francs (whole cents if the total has cents) that add up to exactly
-  // the total: largest remainder method.
+  // Whole francs per part (all >= 0) that add up to exactly `total`, their sum rounded up:
+  // largest remainder method. Each part with a remainder gets at most one extra franc.
   function allocate(values, total) {
-    const scale = Number.isInteger(total) ? 1 : 100;
-    const units = values.map((x) => Math.floor(x * scale + 1e-7));
-    let rest = Math.round(total * scale) - units.reduce((sum, n) => sum + n, 0);
-    const order = values.map((x, i) => i).sort((a, b) => values[b] * scale - units[b] - (values[a] * scale - units[a]) || a - b);
+    const units = values.map((x) => Math.floor(x + 1e-7));
+    let rest = total - units.reduce((sum, n) => sum + n, 0);
+    const order = values.map((x, i) => i).sort((a, b) => values[b] - units[b] - (values[a] - units[a]) || a - b);
     for (let j = 0; rest > 0 && j < order.length; j += 1, rest -= 1) units[order[j]] += 1;
-    if (rest !== 0) {
-      // Only with float noise at the edge: the largest part takes the difference.
-      let big = 0;
-      units.forEach((n, i) => {
-        if (Math.abs(n) > Math.abs(units[big])) big = i;
-      });
-      units[big] += rest;
-    }
-    return units.map((n) => n / scale + 0);
+    return units.map((n) => n + 0);
   }
 
   // A row with a non-finite number gets an error and no prices.
