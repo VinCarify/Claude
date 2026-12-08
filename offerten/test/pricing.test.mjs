@@ -149,7 +149,7 @@ test("cheap bonus applies strictly below the threshold, for listing price and ne
     code: "cheapBonus",
     field: "price",
     level: "info",
-    text: "Mindestmarge +5 %-Punkte (unter CHF 40'000).",
+    text: "Mindestmarge +5 %-Punkte (unter CHF 40\u2019000).",
   });
   assert.ok(!codes(at).includes("cheapBonus"));
   assert.ok(row(below, 12).pIncl > row(at, 12).pIncl);
@@ -171,7 +171,7 @@ test("cheap bonus applies strictly below the threshold, for listing price and ne
   const guessed = P.estimate(usedCar({ price: 20000, newPrice: null }), OPTS, byNew);
   assert.ok(guessed.newPriceEstimated && guessed.newPriceUsed < 40000);
   assert.deepEqual(codes(guessed).slice(-2), ["cheapBonus", "cheapBonusEstimated"]);
-  assert.equal(guessed.warnings.find((w) => w.code === "cheapBonus").text, "Mindestmarge +2.5 %-Punkte (unter CHF 40'000).");
+  assert.equal(guessed.warnings.find((w) => w.code === "cheapBonus").text, "Mindestmarge +2.5 %-Punkte (unter CHF 40\u2019000).");
   assert.ok(!codes(P.estimate(usedCar({ price: 30000, newPrice: 39999 }), OPTS, byNew)).includes("cheapBonusEstimated"));
 });
 
@@ -344,7 +344,7 @@ test("age and km are estimated from each other when one is missing", () => {
   assert.deepEqual(codes(recent), []);
   // new car with 5'000 km
   const driven = P.estimate({ price: 40000, newPrice: 45000, isNew: true, km: 5000, ps: 150 }, OPTS, params);
-  assert.deepEqual(plain(driven.warnings), [{ code: "newButKm", field: "km", level: "fix", text: "Als neu markiert, aber über 1'000 km – bitte Zustand prüfen." }]);
+  assert.deepEqual(plain(driven.warnings), [{ code: "newButKm", field: "km", level: "fix", text: "Als neu markiert, aber über 1\u2019000 km – bitte Zustand prüfen." }]);
   assert.equal(driven.k0, 5000);
   assert.equal(driven.a0, 0);
   // neither first registration nor km
@@ -410,10 +410,12 @@ test("new price: estimated and rounded when missing, capped for old cars, implau
 });
 
 test("VAT: invalid rates fall back to 8.1 %, listing prices excl. VAT are converted", () => {
-  for (const vatRate of [undefined, 0, NaN, -2, 31, "abc", null]) {
+  // missing, emptied (0 or ""), out of range (81 instead of 8.1) or junk: one text that fits every case
+  const fallback = { code: "vatFallback", field: "", level: "fix", text: "MwSt-Satz fehlt oder ist unplausibel – mit 8.1 % gerechnet." };
+  for (const vatRate of [undefined, 0, "", "0", NaN, -2, 30.01, 31, 81, "81", "abc", null]) {
     const r = P.estimate(usedCar(), { ...OPTS, vatRate });
     assert.equal(r.vatRate, 8.1, String(vatRate));
-    assert.deepEqual(plain(r.warnings.find((w) => w.code === "vatFallback")), { code: "vatFallback", field: "", level: "fix", text: "MwSt-Satz fehlt – mit 8.1 % gerechnet." });
+    assert.deepEqual(plain(r.warnings.find((w) => w.code === "vatFallback")), fallback, String(vatRate));
     assert.deepEqual(plain(r.rows), plain(P.estimate(usedCar(), OPTS).rows));
   }
   const other = P.estimate(usedCar(), { ...OPTS, vatRate: 7.7 });
@@ -441,7 +443,10 @@ test("dealer wish: exact D on its term, the same factor on all other terms", () 
   const after = P.estimate(usedCar(), { ...OPTS, dealerRequest: { term: 12, dIncl: wish } });
   const x12 = row(after, 12);
   assert.equal(x12.dIncl, wish);
-  assert.equal(x12.dExcl, P.round2(wish / 1.081));
+  // D excl. follows the VAT rule of the offers: the whole franc that gives the wish (892 / 1.081 = 825.16 -> 825)
+  assert.equal(wish, 892);
+  assert.equal(x12.dExcl, 825);
+  assert.equal(M.vatIncl(x12.dExcl, 8.1), wish);
   assert.equal(x12.dInclProposed, proposed);
   assert.equal(P.round2(sum(x12.partsChf)), x12.dExcl);
   assert.equal(P.round2(sum(x12.parts)), x12.dExcl);
@@ -509,14 +514,25 @@ test("waterfall: adjusted rows keep the proposed cost parts, the adjustment is t
   };
   const before = P.estimate(usedCar(), OPTS);
   const proposal = row(before, 12);
-  // wish on 12 months: D excl. = wish / 1.081 has cents; only the adjustment carries them
+  // wish on 12 months: D excl. is the whole franc that gives the wish (911 / 1.081 = 842.74 -> 842,
+  // 842 × 1.081 = 910.20 -> 911), so the adjustment is whole francs too
+  assert.equal(proposal.dIncl, 811);
   const after = P.estimate(usedCar(), { ...OPTS, dealerRequest: { term: 12, dIncl: proposal.dIncl + 100 } });
   const x = row(after, 12);
-  assert.ok(!Number.isInteger(x.dExcl));
+  assert.deepEqual([x.dIncl, x.dExcl, x.partsChf.adjust], [911, 842, 842 - proposal.dExcl]);
   assert.deepEqual(costs(x), costs(proposal));
-  assert.ok(Object.values(costs(x)).every(Number.isInteger));
-  assert.equal(x.partsChf.adjust, P.round2(x.dExcl - proposal.dExcl));
-  assert.equal(P.round2(sum(x.partsChf)), x.dExcl);
+  assert.ok(Object.values(x.partsChf).every(Number.isInteger));
+  assert.equal(sum(x.partsChf), x.dExcl);
+  // cents only where no whole franc gives the wish, and only the adjustment carries them:
+  // 921 (851 -> 920, 852 -> 922: the largest cent amount is 851.99 -> 921.0012 -> 921) and a wish with cents
+  for (const [dIncl, dExcl] of [[921, 851.99], [911.5, 843.2]]) {
+    const y = row(P.estimate(usedCar(), { ...OPTS, dealerRequest: { term: 12, dIncl } }), 12);
+    assert.deepEqual([y.dIncl, y.dExcl], [dIncl, dExcl], String(dIncl));
+    assert.deepEqual(costs(y), costs(proposal));
+    assert.ok(Object.values(costs(y)).every(Number.isInteger));
+    assert.equal(y.partsChf.adjust, P.round2(y.dExcl - proposal.dExcl));
+    assert.equal(P.round2(sum(y.partsChf)), y.dExcl);
+  }
   // the other terms get the factor: whole francs, adjustment = new D excl. − proposed D excl.
   for (const y of after.rows.filter((r) => r.term !== 12)) {
     const b = row(before, y.term);
@@ -541,6 +557,53 @@ test("waterfall: adjusted rows keep the proposed cost parts, the adjustment is t
     assert.ok(codes(r).includes("dealerRequestIgnored"), String(dIncl));
     assert.deepEqual(plain(r.rows), plain(before.rows));
   }
+});
+
+test("dealer wish: D excl. and incl. follow the VAT rule of the offers (every whole-franc wish 100–3'000, several rates)", () => {
+  // CarifyModel.vatIncl is the reference: incl. = ceilChf(excl. × (1 + rate)). On the wish term D incl. is
+  // the wish and D excl. the largest whole franc that gives it, else (vatIncl skips some amounts:
+  // 851 × 1.081 -> 920, 852 × 1.081 -> 922) the largest cent amount that gives it.
+  let checked = 0;
+  for (const vat of [8.1, 7.7, 3.8, 2.6, 0.5, 30]) {
+    const opts = { ...OPTS, vatRate: vat, terms: [12] };
+    const proposal = P.estimate(usedCar(), opts).rows[0];
+    let wholes = 0;
+    let cents = 0;
+    for (let wish = 100; wish <= 3000; wish += 1) {
+      const r = P.estimate(usedCar(), { ...opts, dealerRequest: { term: 12, dIncl: wish } });
+      const x = r.rows[0];
+      const at = `wish ${wish} at ${vat} %`;
+      assert.equal(x.dIncl, wish, at);
+      assert.equal(M.vatIncl(x.dExcl, vat), wish, at);
+      assert.equal(P.ceilChf(x.dExcl * (1 + vat / 100)), wish, at);
+      const guess = Math.floor(wish / (1 + vat / 100));
+      const whole = [guess + 1, guess, guess - 1].filter((n) => M.vatIncl(n, vat) === wish);
+      if (whole.length) {
+        wholes += 1;
+        assert.equal(x.dExcl, whole[0], at);
+      } else {
+        // no whole franc gives the wish: the largest cent amount that does
+        cents += 1;
+        assert.ok(!Number.isInteger(x.dExcl) && P.round2(x.dExcl) === x.dExcl, at);
+        assert.ok(M.vatIncl((Math.round(x.dExcl * 100) + 1) / 100, vat) > wish, at);
+      }
+      // the waterfall still adds up to D excl.: the proposed cost parts plus the adjustment
+      assert.equal(x.partsChf.adjust, P.round2(x.dExcl - proposal.dExcl), at);
+      assert.equal(P.round2(sum(x.partsChf)), x.dExcl, at);
+      assert.equal(r.dealerFactor === 1, wish === proposal.dIncl, at);
+      checked += 1;
+    }
+    assert.ok(wholes > cents && cents > 0, `${vat} %: ${wholes} whole, ${cents} with cents`);
+    // at 8.1 % vatIncl skips 217 of the 2'901 whole amounts; every other wish gets a whole franc
+    if (vat === 8.1) assert.deepEqual([wholes, cents], [2684, 217]);
+    // a wish with cents, which vatIncl never gives, keeps the exact quotient to the cent
+    for (const wish of [100.5, 650.25, 911.5, 2999.99]) {
+      const x = P.estimate(usedCar(), { ...opts, dealerRequest: { term: 12, dIncl: wish } }).rows[0];
+      assert.deepEqual([x.dIncl, x.dExcl], [wish, P.round2(wish / (1 + vat / 100))], `wish ${wish} at ${vat} %`);
+      assert.equal(P.round2(sum(x.partsChf)), x.dExcl);
+    }
+  }
+  assert.equal(checked, 6 * 2901);
 });
 
 test("dealer factor 0.1–10: a wish outside is not applied, an applied factor carries over to other km packages", () => {
@@ -838,7 +901,7 @@ test("parsePackage is strict: unknown, missing and out-of-range fields are error
   check((d) => delete d.margins[1].pct, "Fehlende Felder: margins[1].pct");
   check((d) => d.margins.push({ term: 24, pct: 75 }), "Ungültiger Wert: margins[3].pct (erlaubt 0–60)");
   check((d) => (d.maintenance.perKmRp = 0.0102), "Einheit prüfen: maintenance.perKmRp in Rappen pro km (0.2–30)");
-  check((d) => (d.maintenance.perKmRpPer10k = 0.004), "Einheit prüfen: maintenance.perKmRpPer10k in Rappen pro km je CHF 10'000 Neupreis (0.05–5)");
+  check((d) => (d.maintenance.perKmRpPer10k = 0.004), "Einheit prüfen: maintenance.perKmRpPer10k in Rappen pro km je CHF 10\u2019000 Neupreis (0.05–5)");
   check((d) => (d.margins = [[1, 20]]), "Ungültiger Wert: margins[0] (erwartet {term, pct})");
   check((d) => d.margins.push({ term: 12, pct: 10 }), "Ungültiger Wert: margins[3].term (Laufzeit 12 doppelt)");
   check((d) => (d.margins = []), "Ungültiger Wert: margins (mindestens ein Eintrag)");
@@ -848,7 +911,7 @@ test("parsePackage is strict: unknown, missing and out-of-range fields are error
   check((d) => delete d.schema, "Das ist keine Kalkulations-Datei (carify-preisschaetzung/1).");
   check((d) => (d.schema = "carify-preisschaetzung/2"), "Andere Version der Kalkulations-Datei – erwartet wird carify-preisschaetzung/1.");
   check((d) => (d.cheapBonus.basis = "list"), "Ungültiger Wert: cheapBonus.basis (erlaubt price oder newPrice)");
-  check((d) => (d.depreciation.kmScale = 0), "Ungültiger Wert: depreciation.kmScale (erlaubt 1–10'000'000)");
+  check((d) => (d.depreciation.kmScale = 0), "Ungültiger Wert: depreciation.kmScale (erlaubt 1–10\u2019000\u2019000)");
   check((d) => (d.depreciation.base = 0.5), "Ungültiger Wert: depreciation.base (erlaubt -3 bis 0)");
   check((d) => (d.depreciation.evBase = 1.5), "Ungültiger Wert: depreciation.evBase (erlaubt -1 bis 1)");
   check((d) => (d.paymentFeePct = "2.5"), "Ungültiger Wert: paymentFeePct (erlaubt 0–60)");
@@ -862,6 +925,54 @@ test("parsePackage is strict: unknown, missing and out-of-range fields are error
   check((d) => Object.assign(d, { paymentFeePct: -1, interestPct: 61 }), "Ungültiger Wert: paymentFeePct (erlaubt 0–60); Ungültiger Wert: interestPct (erlaubt 0–60)");
   assert.deepEqual(plain(P.parsePackage("{ not json")), { ok: false, error: "Datei nicht lesbar – das ist kein gültiges JSON." });
   for (const junk of [null, undefined, 42, "[1,2]", "null", [pkg()]]) assert.equal(P.parsePackage(junk).ok, false);
+});
+
+test("texts group thousands with U+2019 like the app, never with a straight apostrophe", () => {
+  const straight = /\d['`\u00b4\u2018]\d/;
+  const warnings = new Map();
+  const collect = (r) => r.warnings.forEach((w) => warnings.set(w.code, w.text));
+  const byPrice = withParams({ cheapBonus: { belowChf: 40000, addPct: 2, basis: "price" } });
+  const byNew = withParams({ cheapBonus: { belowChf: 40000, addPct: 2, basis: "newPrice" } });
+  // every warning code: a cheap electric car with a future first registration, no VAT rate and a wish
+  // far below the proposal; cars without km, first registration or new price; a driven new car; wishes
+  collect(P.estimate({ price: 800, priceVatExcl: true, firstReg: "2030-01", km: 30000, fuel: "electric", newPrice: 100 }, { ...OPTS, vatRate: 0, dealerRequest: { term: 12, dIncl: 1 } }, byPrice));
+  collect(P.estimate({ price: 30000 }, OPTS));
+  collect(P.estimate({ price: 30000, firstReg: "2010-01", ps: 100 }, OPTS));
+  collect(P.estimate({ price: 40000, newPrice: 45000, isNew: true, firstReg: "2025-01", km: 5000, ps: 150 }, OPTS));
+  collect(P.estimate(usedCar({ price: 20000, newPrice: null }), OPTS, byNew));
+  collect(P.estimate(usedCar(), { ...OPTS, dealerRequest: { term: 12, dIncl: 8110 } }));
+  assert.equal(warnings.size, 18, [...warnings.keys()].join(", "));
+  for (const [code, text] of warnings) assert.ok(!straight.test(text), `${code}: ${text}`);
+  assert.equal(warnings.get("cheapBonus"), "Mindestmarge +2 %-Punkte (unter CHF 40\u2019000).");
+  assert.equal(warnings.get("newButKm"), "Als neu markiert, aber über 1\u2019000 km – bitte Zustand prüfen.");
+  assert.equal(warnings.get("dealerAdjusted"), "Händlervergütung angepasst: +900 % auf alle Laufzeiten.");
+  // import errors: every numeric field out of range, list fields and the count of further names
+  const errors = [];
+  const imp = (mutate) => {
+    const data = pkg();
+    mutate(data);
+    const res = P.parsePackage(JSON.stringify(data));
+    assert.equal(res.ok, false);
+    errors.push(res.error);
+    return res.error;
+  };
+  for (const [group, value] of Object.entries(pkg())) {
+    if (typeof value === "number") imp((d) => (d[group] = 1e12));
+    else if (value && typeof value === "object" && !Array.isArray(value)) {
+      for (const leaf of Object.keys(value)) if (typeof value[leaf] === "number") imp((d) => (d[group][leaf] = 1e12));
+    }
+  }
+  assert.equal(imp((d) => (d.kmPerYearTypical = 5)), "Ungültiger Wert: kmPerYearTypical (erlaubt 1\u2019000–100\u2019000)");
+  assert.equal(imp((d) => (d.newPriceEstimate = { maxKm: 5 })), "Ungültiger Wert: newPriceEstimate.maxKm (erlaubt 10\u2019000–1\u2019000\u2019000)");
+  assert.equal(imp((d) => (d.kmOptions = [50])), "Ungültiger Wert: kmOptions[0] (erlaubt 100–20\u2019000, ganze Zahl)");
+  assert.equal(imp((d) => (d.cheapBonus.belowChf = -1)), "Ungültiger Wert: cheapBonus.belowChf (erlaubt 0–10\u2019000\u2019000)");
+  assert.equal(imp((d) => (d.depreciation.base = 0.5)), "Ungültiger Wert: depreciation.base (erlaubt -3 bis 0)");
+  const many = imp((d) => {
+    for (let i = 0; i < 1234; i++) d[`x${i}`] = 1;
+  });
+  assert.ok(many.endsWith(", x9 (+1\u2019224 weitere)"), many);
+  assert.ok(errors.length > 25);
+  for (const error of errors) assert.ok(!straight.test(error), error);
 });
 
 test("toPackage and parsePackage round-trip; the export leaves out example and importedAt", () => {
@@ -905,7 +1016,7 @@ test("per-km tariffs are 0 or within the unit range, in saved settings and impor
     return P.parsePackage(JSON.stringify(data)).error;
   };
   for (const value of [0.1, 0.0102, 1e-9, -1, 31]) assert.equal(unit("perKmRp", value), "Einheit prüfen: maintenance.perKmRp in Rappen pro km (0.2–30)", String(value));
-  for (const value of [0.04, 1e-9, -0.5, 5.5]) assert.equal(unit("perKmRpPer10k", value), "Einheit prüfen: maintenance.perKmRpPer10k in Rappen pro km je CHF 10'000 Neupreis (0.05–5)", String(value));
+  for (const value of [0.04, 1e-9, -0.5, 5.5]) assert.equal(unit("perKmRpPer10k", value), "Einheit prüfen: maintenance.perKmRpPer10k in Rappen pro km je CHF 10\u2019000 Neupreis (0.05–5)", String(value));
   assert.equal(unit("perKmRp", "1.5"), "Ungültiger Wert: maintenance.perKmRp (erlaubt 0 oder 0.2–30)");
   for (const value of [0.2, 30]) assert.equal(unit("perKmRp", value), undefined);
   for (const value of [0.05, 5]) assert.equal(unit("perKmRpPer10k", value), undefined);

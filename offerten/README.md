@@ -42,8 +42,10 @@ Gut zu wissen:
 Knopf **Preisschätzung** oben neben «＋ Neu»: Inserat rein – Händlervergütung und Kundenpreis raus. Für ein Auto aus einem
 Inserat (AutoScout24, Autolina) schätzt die App pro Laufzeit die **Händlervergütung** (deckt Wertverlust, Zins,
 Unterhalt, Steuern und Einlösung des Händlers) und den **Kundenpreis**. Mit «In Offerte übernehmen» landet das Auto
-samt Preisen in einer neuen oder der offenen Offerte. Es sind Richtwerte: Händlervergütung vor dem Versand mit dem
-Händler klären.
+samt Preisen in einer neuen oder der offenen Offerte, die dann als «indikativ» markiert ist (abwählbar). Es sind
+Richtwerte: Händlervergütung vor dem Versand mit dem Händler klären. Ein Wunsch des Händlers («Händler verlangt») gilt
+für die Laufzeit und das KM-Paket, für die er eingetragen ist; die übrigen Laufzeiten und KM-Pakete passt die App
+anteilig an.
 
 So kommt das Inserat in die App:
 
@@ -81,8 +83,9 @@ Die echten Werte (Mindestmargen, Kostensätze, Versicherung, Restwert-Kurve) ste
 
 - **Import**: **Einstellungen → Preisschätzung → «Kalkulation importieren»** oder direkt in der Preisschätzung beim
   Hinweis «Beispielwerte» auf **Werte importieren**. Ersetzt nur die Kalkulation; Team, Texte und Katalog bleiben.
+  Umgekehrt behält ein Import der Einstellungen die Kalkulation – ausser die Datei bringt eine eigene, geprüfte mit.
 - Die Datei wird streng geprüft: Unbekannte oder fehlende Felder und Werte ausserhalb des erlaubten Bereichs meldet die
-  App mit Namen und übernimmt dann gar nichts. Nichts wird still korrigiert.
+  App mit Namen (die Meldung bleibt im Tab stehen) und übernimmt dann gar nichts. Nichts wird still korrigiert.
 - **«Kalkulation exportieren»** schreibt sie wieder als Datei (`carify-preisschaetzung-JJJJ-MM-TT.json`). Einzelne Werte
   lassen sich unter Einstellungen → Preisschätzung anpassen; der Export der Einstellungen enthält die Kalkulation auch.
 - Aufbau wie `DEFAULT_PARAMS` in `public/lib/pricing.js` (kommentiert). Ein vollständiges Beispiel mit erfundenen
@@ -134,7 +137,7 @@ JSON mit `"schema": "carify-offerten/1"`. Fehlende Felder werden mit Standardwer
 | `defaults` | KM-Pakete, Laufzeiten, MwSt-Satz, Gültigkeit, Mehrkilometer, Kündigungsfrist, Insurance-Packages, Package Types |
 | `branding` | `logo`, `coverImage`, `coverLayout` (`bottom` oder `page`), `chartImage`, `whyImage` (Data-URLs), `references[]`, `referenceLogos[]`, `badges[]` (optional mit `image`) |
 | `catalog[]` | Fahrzeuge mit Preismatrix (`kms`, `rows[{months, prices, insurance}]`) |
-| `pricing` | Kalkulation der Preisschätzung wie in der Kalkulations-Datei, dazu `example` (Beispielwerte ja/nein) und `importedAt`. Fehlt sie, gelten die Beispielwerte |
+| `pricing` | Kalkulation der Preisschätzung wie in der Kalkulations-Datei, dazu `example` (Beispielwerte ja/nein) und `importedAt`. Fehlt sie (oder hat sie nur Beispielwerte), bleibt beim Import die Kalkulation im Browser |
 | `texts.de/fr/en` | Alle Texte. Platzhalter `{{…}}`, `**fett**`, Leerzeile = Absatz, `• ` = Aufzählung |
 
 Alles lässt sich auch in der App unter **Einstellungen** bearbeiten und wieder exportieren.

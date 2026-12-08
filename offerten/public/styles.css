@@ -1251,9 +1251,12 @@ select.input {
   bottom: 24px;
   z-index: 100;
   transform: translateX(-50%);
+  /* As wide as the text (left: 50% alone would allow only half the screen on phones). */
+  width: max-content;
   max-width: calc(100vw - 32px);
   padding: 11px 18px;
-  border-radius: 999px;
+  /* A pill for one line, rounded corners for longer messages (e.g. import errors). */
+  border-radius: 21px;
   background: var(--ink);
   color: var(--bg);
   font-size: 14px;
@@ -1833,6 +1836,23 @@ select.input {
 .est-set-date {
   font-size: 13px;
   color: var(--ink-3);
+}
+
+/* Result of the last calculation import: stays until the next one (the toast disappears). */
+.est-set-result {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: var(--r-sm);
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.est-set-result.est-set-error {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 /* Labels of different length: inputs line up at the bottom. */

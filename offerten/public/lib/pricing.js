@@ -87,7 +87,7 @@ globalThis.CarifyPricing = (function () {
     { path: "interestPct", req: true, range: PCT },
     { path: "maintenance.monthly", req: true, range: MONEY },
     { path: "maintenance.perKmRp", req: true, range: [0, 30], unit: [0.2, 30], unitText: "in Rappen pro km" },
-    { path: "maintenance.perKmRpPer10k", req: true, range: [0, 5], unit: [0.05, 5], unitText: "in Rappen pro km je CHF 10'000 Neupreis" },
+    { path: "maintenance.perKmRpPer10k", req: true, range: [0, 5], unit: [0.05, 5], unitText: "in Rappen pro km je CHF 10\u2019000 Neupreis" },
     { path: "taxes.yearly", req: true, range: MONEY },
     { path: "taxes.perPs", req: true, range: MONEY },
     { path: "oneTime.registration", req: true, range: MONEY },
@@ -132,8 +132,10 @@ globalThis.CarifyPricing = (function () {
   };
 
   // Warnings per code: [level, field, text]. "fix" = check or complete the input, "info" = hint.
+  // Thousands are grouped with U+2019 like the app (CarifyFormat.number), see fmt().
   const WARNINGS = {
-    vatFallback: ["fix", "", "MwSt-Satz fehlt – mit 8.1 % gerechnet."],
+    // No rate, 0 (an emptied setting), a negative rate or one above 30 %.
+    vatFallback: ["fix", "", "MwSt-Satz fehlt oder ist unplausibel – mit 8.1 % gerechnet."],
     priceLow: ["fix", "price", "Preis im Inserat sehr tief – bitte prüfen."],
     priceVatExcl: ["info", "price", "Preis im Inserat exkl. MwSt – auf inkl. umgerechnet."],
     firstRegFuture: ["fix", "firstReg", "Erstzulassung liegt in der Zukunft – bitte prüfen."],
@@ -141,7 +143,7 @@ globalThis.CarifyPricing = (function () {
     ageKmMissing: ["fix", "firstReg", "Erstzulassung und Kilometerstand fehlen – Schätzung unzuverlässig."],
     newButOld: ["fix", "firstReg", "Als neu markiert, aber Erstzulassung über 6 Monate alt – mit Alter gerechnet."],
     kmFromAge: ["fix", "km", "Kilometerstand fehlt – aus dem Alter geschätzt."],
-    newButKm: ["fix", "km", "Als neu markiert, aber über 1'000 km – bitte Zustand prüfen."],
+    newButKm: ["fix", "km", "Als neu markiert, aber über 1\u2019000 km – bitte Zustand prüfen."],
     newPriceImplausible: ["fix", "newPrice", "Neupreis unplausibel – bitte prüfen. Gerechnet mit Schätzung."],
     newPriceRough: ["fix", "newPrice", "Neupreis bitte eintragen – die Schätzung ist hier unsicher."],
     newPriceEstimated: ["info", "newPrice", "Neupreis geschätzt."],
@@ -185,10 +187,26 @@ globalThis.CarifyPricing = (function () {
   // Whole francs rounded up; float noise (1284.0000000002) does not add a franc.
   const ceilInt = (n) => Math.ceil(n - 1e-9) + 0;
 
-  // 40000 -> "40'000", 2.5 -> "2.5" (texts use the apostrophe as thousands separator).
+  // Amount excl. VAT for an amount incl. VAT (the dealer wish), so that the pair follows the app's rule
+  // incl. = ceilChf(excl·(1+vat)) (CarifyModel.vatIncl): the largest whole franc that gives exactly
+  // `incl` (650 -> 601); if no whole franc does (vatIncl skips some amounts), the largest cent amount
+  // that does; for an amount with cents, which vatIncl never gives, the exact quotient to the cent.
+  // Only these candidates can qualify: one step higher overshoots by more than round2 absorbs, and the
+  // floating-point floor is off by at most one step.
+  function vatExclOf(incl, vat) {
+    const exact = incl / (1 + vat);
+    const whole = Math.floor(exact + 1e-9);
+    for (const n of [whole + 1, whole]) if (ceilChf(n * (1 + vat)) === incl) return n + 0;
+    const cents = Math.floor(exact * 100);
+    for (const c of [cents + 1, cents, cents - 1]) if (ceilChf((c / 100) * (1 + vat)) === incl) return c / 100 + 0;
+    return round2(exact);
+  }
+
+  // 40000 -> "40\u2019000", 2.5 -> "2.5": thousands grouped with U+2019 (right single quotation mark)
+  // like CarifyFormat.number in the app, so lib texts and app numbers look the same side by side.
   function fmt(n) {
     const [int, dec] = String(Math.abs(round2(n))).split(".");
-    return (n < 0 ? "-" : "") + int.replace(/\B(?=(\d{3})+(?!\d))/g, "'") + (dec ? `.${dec}` : "");
+    return (n < 0 ? "-" : "") + int.replace(/\B(?=(\d{3})+(?!\d))/g, "\u2019") + (dec ? `.${dec}` : "");
   }
 
   // A number allowed for a parameter: within its range; a per-km tariff is 0 or within its unit range.
@@ -200,7 +218,7 @@ globalThis.CarifyPricing = (function () {
 
   function nameList(names) {
     const shown = names.slice(0, 10).join(", ");
-    return names.length > 10 ? `${shown} (+${names.length - 10} weitere)` : shown;
+    return names.length > 10 ? `${shown} (+${fmt(names.length - 10)} weitere)` : shown;
   }
 
   // 64900, "64900", "64'900", "64’900", "64 900", "CHF 64'900.–", "77'100 km", "3.5", "0,5" -> number;
@@ -418,7 +436,7 @@ globalThis.CarifyPricing = (function () {
     const missing = missingFields(data);
     if (missing.length) return fail(`Fehlende Felder: ${nameList(missing)}`);
     const problems = invalidValues(data);
-    if (problems.length) return fail(problems.slice(0, 3).join("; ") + (problems.length > 3 ? ` (+${problems.length - 3} weitere)` : ""));
+    if (problems.length) return fail(problems.slice(0, 3).join("; ") + (problems.length > 3 ? ` (+${fmt(problems.length - 3)} weitere)` : ""));
     const params = readParams(data);
     params.example = false;
     params.label = cleanLabel(own(data, "label")) || MSG.importedLabel;
@@ -819,7 +837,7 @@ globalThis.CarifyPricing = (function () {
       let dIncl;
       if (b.term === requestTerm) {
         dIncl = wish;
-        dExcl = round2(dIncl / (1 + vat));
+        dExcl = vatExclOf(wish, vat);
         parts.adjust = dExcl - b.dNet;
       } else {
         parts.adjust = b.dNet * (factor - 1);
@@ -827,7 +845,7 @@ globalThis.CarifyPricing = (function () {
         dIncl = ceilChf(dExcl * (1 + vat));
       }
       // The waterfall keeps the proposed cost parts; the adjustment is the difference to dExcl
-      // (whole francs, cents only on the term of a dealer wish).
+      // (whole francs; cents only on the term of a dealer wish that no whole franc excl. VAT gives).
       const partsChf = {};
       const partsOut = {};
       COST_KEYS.forEach((key, i) => {

@@ -129,6 +129,10 @@
   let toastTimer = 0;
   function toast(text) {
     const el = $("#toast");
+    // An open modal dialog covers the page and makes it inert: the toast goes into the dialog, so
+    // it stays readable and is announced. It moves back to the page when the dialog closes.
+    const host = [...document.querySelectorAll("dialog[open]")].pop() || document.body;
+    if (el.parentElement !== host) host.append(el);
     el.textContent = text;
     el.hidden = false;
     clearTimeout(toastTimer);
@@ -758,12 +762,12 @@
       h("tbody", {}, v.rows.map((row, r) => h("tr", {},
         h("th", { scope: "row", text: String(row.months) }),
         v.kms.map((km, c) => {
-          const input = numberInput(row.prices[km], (val) => change((veh) => (veh.rows[r].prices[km] = val)), { "aria-label": `${row.months} Monate, ${F.number(km)} km` });
+          const input = numberInput(row.prices[km], (val) => change((veh) => (veh.rows[r].prices[km] = val)), { "aria-label": `${monthsText(row.months)}, ${F.number(km)} km` });
           inputs.push({ input, r, c });
           return h("td", {}, input);
         }),
-        h("td", { class: "col-ins" }, numberInput(row.insurance, (val) => change((veh) => (veh.rows[r].insurance = val)), { "aria-label": `${row.months} Monate, Versicherungs-Aufpreis` })),
-        h("td", { class: "col-plan" }, planSelect(row.plan, (val) => change((veh) => (veh.rows[r].plan = val)), `${row.months} Monate, Fix oder Flex`))))));
+        h("td", { class: "col-ins" }, numberInput(row.insurance, (val) => change((veh) => (veh.rows[r].insurance = val)), { "aria-label": `${monthsText(row.months)}, Versicherungs-Aufpreis` })),
+        h("td", { class: "col-plan" }, planSelect(row.plan, (val) => change((veh) => (veh.rows[r].plan = val)), `${monthsText(row.months)}, Fix oder Flex`))))));
 
     // Paste a block from Excel / Google Sheets: tabs = columns, new lines = rows.
     for (const { input, r, c } of inputs) {
@@ -915,7 +919,7 @@
           input.addEventListener("change", () => {
             create.disabled = !box.querySelector("input:checked");
           });
-          return h("label", { class: "check" }, input, h("span", { text: `${o.months} Monate · ${F.number(o.km)} km/Monat · ${F.chf(o.price)}${o.insurance != null ? ` (Vers. +${o.insurance})` : ""}` }));
+          return h("label", { class: "check" }, input, h("span", { text: `${monthsText(o.months)} · ${F.number(o.km)} km/Monat · ${F.chf(o.price)}${o.insurance != null ? ` (Vers. +${o.insurance})` : ""}` }));
         }))));
     }
     $("#contract-dialog").showModal();
@@ -1004,8 +1008,11 @@
   }
 
   let fileHandler = null;
-  function pickFile(handler) {
+  let fileError = null;
+  // opts.onError(text): also told when the file cannot be read (besides the toast).
+  function pickFile(handler, opts) {
     fileHandler = handler;
+    fileError = opts?.onError || null;
     const input = $("#file-input");
     input.value = "";
     input.click();
@@ -1018,7 +1025,9 @@
       const data = JSON.parse(await file.text());
       fileHandler(data);
     } catch (err) {
-      toast(err instanceof SyntaxError ? "Die Datei ist kein gültiges JSON." : err.message || "Import fehlgeschlagen.");
+      const text = err instanceof SyntaxError ? "Die Datei ist kein gültiges JSON." : err.message || "Import fehlgeschlagen.";
+      fileError?.(text);
+      toast(text);
     }
   }
 
@@ -1049,6 +1058,12 @@
     const merged = M.mergeSettings(data);
     const hadData = state.settings.company.street || state.settings.team.length;
     if (hadData && !confirm("Bestehende Einstellungen in diesem Browser ersetzen?")) return;
+    // The calculation comes in its own file: it stays unless the settings file brings one, and an
+    // example calculation never replaces a checked one.
+    const current = state.settings.pricing;
+    const withPricing = data !== null && typeof data === "object" && Object.hasOwn(data, "pricing");
+    const keepPricing = !withPricing || (merged.pricing.example && !current.example);
+    if (keepPricing) merged.pricing = M.clone(current);
     // Store first: if the browser storage is full the old settings stay (the toast says why).
     if (!store.set(KEYS.settings, merged)) return;
     state.settings = merged;
@@ -1059,7 +1074,16 @@
     updateBanner();
     if ($("#settings-dialog").open) renderSettings();
     if (estimateOpen()) renderEstimate({ keepScroll: true });
-    toast(`Einstellungen importiert${merged.label ? `: ${merged.label}` : ""}`);
+    const calc = keepPricing ? `Kalkulation «${current.label}» behalten` : `Kalkulation ersetzt durch «${merged.pricing.label}»`;
+    toast(`Einstellungen importiert${merged.label ? `: ${merged.label}` : ""} · ${calc}`);
+  }
+
+  // Result of the last calculation import, shown in the settings tab until the next one.
+  let pricingImportNote = null; // { ok, text }
+
+  function notePricingImport(ok, text) {
+    pricingImportNote = { ok, text };
+    if ($("#settings-dialog").open && settingsTab === "pricing") renderSettings();
   }
 
   // Calculation file of the Preisschätzung ("carify-preisschaetzung/1"): checked strictly, replaces
@@ -1067,14 +1091,17 @@
   function importPricing(data) {
     const result = M.mergePricing(state.settings, data, today());
     if (!result.ok) {
+      notePricingImport(false, result.error);
       toast(result.error);
       return;
     }
     if (!store.set(KEYS.settings, result.settings)) return;
     state.settings = result.settings;
+    const text = `Kalkulation «${result.settings.pricing.label}» übernommen (${result.count} Werte) ✓`;
+    pricingImportNote = { ok: true, text };
     if ($("#settings-dialog").open) renderSettings();
     if (estimateOpen()) renderEstimate({ keepScroll: true });
-    toast(`Kalkulation «${result.settings.pricing.label}» übernommen (${result.count} Werte) ✓`);
+    toast(text);
   }
 
   function exportPricing() {
@@ -1442,17 +1469,22 @@
     return true;
   }
 
-  // Number input for a calculation value: invalid input is marked and not stored; when the field
-  // loses focus it shows the stored value again (silently).
+  // Number input for a calculation value: invalid input is marked and not stored. The value from
+  // before this edit (taken when the field gets the focus) stays stored while the input is invalid –
+  // never a valid prefix typed on the way ("65" passes "6") – and comes back when the field is left.
   function pricingInput(value, onValue, read, attrs) {
+    let before = read();
     const input = numberInput(value, (v) => {
       const ok = v !== null && onValue(v);
       input.classList.toggle("is-invalid", !ok);
+      if (!ok && before != null && read() !== before) onValue(before);
     }, attrs);
+    input.addEventListener("focus", () => {
+      before = read();
+    });
     input.addEventListener("change", () => {
       if (!input.classList.contains("is-invalid")) return;
-      const stored = read();
-      input.value = stored == null ? "" : String(stored);
+      input.value = before == null ? "" : String(before);
       input.classList.remove("is-invalid");
     });
     return input;
@@ -1471,33 +1503,65 @@
   }
 
   function pricingList(label, path, opts) {
-    const read = () => pathGet(state.settings.pricing, path).join(", ");
-    const input = textInput(read(), (raw) => {
+    const read = () => pathGet(state.settings.pricing, path).slice();
+    const save = (list) => {
+      const wanted = JSON.stringify([...new Set(list)].sort((a, b) => a - b));
+      return editPricing((d) => pathSet(d, path, list), (n) => JSON.stringify(pathGet(n, path)) === wanted);
+    };
+    // As pricingInput: while the list is invalid, the list from before this edit stays stored.
+    let before = read();
+    const input = textInput(read().join(", "), (raw) => {
       const list = numberList(raw);
-      const wanted = JSON.stringify(list ? [...new Set(list)].sort((a, b) => a - b) : null);
-      const ok = !!list && editPricing((d) => pathSet(d, path, list), (n) => JSON.stringify(pathGet(n, path)) === wanted);
+      const ok = !!list && save(list);
       input.classList.toggle("is-invalid", !ok);
-      if (ok) opts?.onSaved?.();
+      if (!ok && JSON.stringify(read()) !== JSON.stringify(before)) save(before);
+      opts?.onSaved?.();
     }, opts?.attrs);
+    input.addEventListener("focus", () => {
+      before = read();
+    });
     input.addEventListener("change", () => {
       input.classList.remove("is-invalid");
-      input.value = read();
+      input.value = read().join(", ");
     });
     return field(label, input, opts);
   }
 
+  // Unchanged public example values (the label does not count).
+  function isExampleCalculation(params) {
+    const values = (p) => {
+      const pkg = P.toPackage(p);
+      delete pkg.label;
+      return JSON.stringify(pkg);
+    };
+    return values(params) === values(P.DEFAULT_PARAMS);
+  }
+
+  // "Aktiv: Testwerte (erfunden)" – the example calculation is named by its badge only.
+  function pricingStatusText(p) {
+    return p.example && p.label === P.DEFAULT_PARAMS.label ? "Aktiv:" : `Aktiv: ${p.label}`;
+  }
+
   function settingsPricing() {
     const p = state.settings.pricing;
-    const statusLabel = h("strong", { text: `Aktiv: ${p.label}` });
+    const statusLabel = h("strong", { text: pricingStatusText(p) });
     let stateTag;
-    if (p.example) stateTag = h("span", { class: "est-badge", text: "Beispielwerte" });
+    // Unticked after an import: not example values, but not marked as checked either.
+    if (p.example) stateTag = h("span", { class: "est-badge", text: p.importedAt ? "ungeprüft" : "Beispielwerte" });
     else stateTag = h("span", { class: "est-set-date", text: p.importedAt ? `importiert am ${F.date(p.importedAt)}` : "von Hand als geprüft markiert" });
 
+    // As pricingInput: an empty label is not stored, the label from before this edit stays.
+    let labelBefore = p.label;
+    const setLabel = (label) => editPricing((d) => (d.label = label), () => true);
     const labelInput = textInput(p.label, (raw) => {
-      const ok = raw.trim() !== "" && editPricing((d) => (d.label = raw), () => true);
+      const ok = raw.trim() !== "" && setLabel(raw);
       labelInput.classList.toggle("is-invalid", !ok);
-      if (ok) statusLabel.textContent = `Aktiv: ${state.settings.pricing.label}`;
+      if (!ok && state.settings.pricing.label !== labelBefore) setLabel(labelBefore);
+      statusLabel.textContent = pricingStatusText(state.settings.pricing);
     }, { maxlength: "80" });
+    labelInput.addEventListener("focus", () => {
+      labelBefore = state.settings.pricing.label;
+    });
     labelInput.addEventListener("change", () => {
       labelInput.classList.remove("is-invalid");
       labelInput.value = state.settings.pricing.label;
@@ -1509,8 +1573,20 @@
         const entry = d.margins.find((x) => x.term === m.term);
         if (entry) entry.pct = v;
       }, (n) => n.margins.some((x) => x.term === m.term && x.pct === v)), read);
-      return field(`${m.term} Mte · Mindestmarge %`, input);
+      return field(`${mteText(m.term)} · Mindestmarge %`, input);
     });
+
+    const checked = checkboxWithId("est-set-checked", "Werte sind geprüft (keine Beispielwerte)", !p.example, (v) => {
+      // One click must not turn the public example values into "checked" ones by mistake.
+      if (v && isExampleCalculation(state.settings.pricing) && !confirm("Das sind noch die öffentlichen Beispielwerte – trotzdem als geprüft markieren?")) {
+        checked.querySelector("input").checked = false;
+        return;
+      }
+      set((s) => {
+        s.pricing = P.normalizeParams({ ...s.pricing, example: !v });
+      }, { settings: true });
+    });
+    const note = pricingImportNote;
 
     const kmDefault = select("Standard-km", p.kmOptions.map((k) => [String(k), `${F.number(k)} km/Monat`]), String(p.defaultKm), (v) => {
       editPricing((d) => (d.defaultKm = Number(v)), (n) => n.defaultKm === Number(v));
@@ -1526,11 +1602,11 @@
       h("p", { class: "lead", text: "Rechenwerte der Preisschätzung: Mindestmargen, Kosten des Händlers, Versicherung. Die echten Werte kommen als Datei (intern abgelegt) – nie öffentlich teilen." }),
       h("div", { class: "est-set-status" }, statusLabel, stateTag),
       h("div", { class: "image-actions" },
-        button("Kalkulation importieren", () => pickFile(importSettings), "btn-primary btn-sm"),
+        button("Kalkulation importieren", () => pickFile(importSettings, { onError: (text) => notePricingImport(false, text) }), "btn-primary btn-sm"),
         button("Kalkulation exportieren", exportPricing, "btn-sm")),
-      checkboxWithId("est-set-checked", "Werte sind geprüft (keine Beispielwerte)", !p.example, (v) => set((s) => {
-        s.pricing = P.normalizeParams({ ...s.pricing, example: !v });
-      }, { settings: true })),
+      // The toast disappears after a few seconds: the result of the last import stays readable here.
+      note ? h("p", { class: `est-set-result${note.ok ? "" : " est-set-error"}`, id: "est-set-result", role: note.ok ? "status" : "alert", text: note.text }) : null,
+      checked,
       field("Bezeichnung der Kalkulation", labelInput),
       section("Mindestmarge je Laufzeit", [
         h("div", { class: "est-set-grid" }, margins),
@@ -1550,7 +1626,7 @@
           pricingNumber("Unterhalt CHF/Mt fix", "maintenance.monthly"),
           pricingNumber("Unterhalt Rp/km", "maintenance.perKmRp", { hint: "in Rappen pro km: 0 oder 0.2–30" })),
         h("div", { class: "row" },
-          pricingNumber("+ Rp/km je CHF 10'000 Neupreis", "maintenance.perKmRpPer10k", { hint: "in Rappen: 0 oder 0.05–5" }),
+          pricingNumber(`+ Rp/km je CHF ${F.number(10000)} Neupreis`, "maintenance.perKmRpPer10k", { hint: "in Rappen: 0 oder 0.05–5" }),
           pricingNumber("Händler-Zuschlag %", "dealerMarkupPct", { hint: "auf alle Kosten, meist 0" })),
         h("div", { class: "row" },
           pricingNumber("Steuer & Vignette CHF/Jahr", "taxes.yearly"),
@@ -1584,7 +1660,7 @@
       ], { open: false }),
       section("Laufzeiten & km", [
         pricingList("Laufzeiten zur Auswahl (Monate, mit Komma)", "terms", { hint: "Ganze Zahlen 1–120." }),
-        pricingList("km-Optionen (km/Monat, mit Komma)", "kmOptions", { hint: "Ganze Zahlen 100–20'000.", onSaved: refreshKmSelect }),
+        pricingList("km-Optionen (km/Monat, mit Komma)", "kmOptions", { hint: `Ganze Zahlen 100–${F.number(20000)}.`, onSaved: refreshKmSelect }),
         kmDefault,
         segmented("Rundung Kundenpreis", [[1, "1 CHF"], [5, "5 CHF"], [10, "10 CHF"]], p.roundTo, (v) => {
           editPricing((d) => (d.roundTo = v), (n) => n.roundTo === v);
@@ -1639,20 +1715,35 @@
   const EST_FIELDS = ["title", "isNew", "firstReg", "km", "ps", "fuel", "gearbox", "price", "priceVatExcl", "newPrice", "url"];
   // Input ids per field: warnings name a field, the checklist focuses its input.
   const EST_INPUT = { title: "est-f-title", firstReg: "est-f-firstreg", km: "est-f-km", ps: "est-f-ps", fuel: "est-f-fuel", gearbox: "est-f-gearbox", price: "est-f-price", newPrice: "est-f-newprice", url: "est-f-url", dealer: "est-f-dealer" };
-  const NOTE_FIELDS = ["firstReg", "km", "ps", "fuel", "price", "newPrice"];
+  const NOTE_FIELDS = ["firstReg", "km", "ps", "fuel", "price", "newPrice", "url"];
+  // Names in "Bitte prüfen" when a typed value cannot be read.
+  const EST_LABEL = { firstReg: "Erstzulassung", km: "Kilometerstand", ps: "Leistung (PS)", price: "Preis im Inserat", newPrice: "Neupreis", url: "Link zum Inserat" };
   const FOUND_ORDER = [["title", "Bezeichnung"], ["price", "Preis"], ["firstReg", "Erstzulassung"], ["km", "km"], ["ps", "PS"], ["fuel", "Treibstoff"], ["gearbox", "Getriebe"], ["newPrice", "Neupreis"]];
   const EST_FOOT = "Richtwert: deckt Wertverlust, Zins, Unterhalt, Steuern und Einlösung des Händlers – kostendeckend, liegt bei jungen Autos oft über heutigen Abos. Kundenpreise erreichen genau die Mindestmarge – nicht tiefer offerieren. Händlervergütung vor dem Versand mit dem Händler klären.";
+  const DEALER_UNREADABLE = "Händler-Wunsch nicht übernommen – Betrag bitte prüfen.";
   const MINUS = "−";
+  const KW_TO_PS = 1.35962; // as CarifyListing
+  const TYPE_PAUSE = 800; // ms without typing before an unreadable value is marked (or a wish applied)
 
-  let est = null; // { v, vehicle, kmPerMonth, terms, selectedTerm, dealerRequest, transferKms }
+  let est = null; // { v, vehicle, kmPerMonth, terms, selectedTerm, dealerRequest: {term, dIncl, km}, transferKms }
   let lastEstimate = null; // last CarifyPricing.estimate result shown
   let estSaveTimer = 0;
   let estRenderTimer = 0;
   let estLiveTimer = 0;
   let estScrollY = 0; // window scroll of the document view, restored on the way back
   let estTransferOpen = false;
+  let estTransferIndicative = true; // "Offerte als «indikativ» markieren" in the transfer panel
   const noPasteStatus = () => ({ text: "", warn: false, notes: [], link: "" });
   let estPaste = noPasteStatus(); // status under the paste box (this visit only)
+  // Fields whose typed text cannot be read (key → note under the field). The value from before the
+  // edit stays in use, so transfer and copy wait until the field is fixed.
+  const estUnreadable = new Map();
+  let estDealerCtx = ""; // "term|km" the unreadable wish was typed for
+  let estDealerHidden = false; // a "Bitte prüfen" item of the wish was held back while typing
+  // Rebuilds of the vehicle card / the whole view: a field's pending check (typing pause) is void
+  // once its input was replaced.
+  let estVehicleGen = 0;
+  let estViewGen = 0;
 
   const isInt = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
   const intSet = (list, min, max) => [...new Set((Array.isArray(list) ? list : []).map(Number).filter((n) => isInt(n, min, max)))].sort((a, b) => a - b);
@@ -1661,6 +1752,80 @@
   const monthYearText = (ym) => (/^\d{4}-\d{2}$/.test(ym || "") ? `${ym.slice(5, 7)}.${ym.slice(0, 4)}` : "");
   const signed = (n, text) => (n > 0 ? `+${text}` : n < 0 ? `${MINUS}${text}` : text);
   const round1 = (n) => Math.round(n * 10) / 10;
+
+  // ---- typed values: read as a whole. The listing scanners take the first number of any text
+  // ("-100" → 100, "77k" → 77), which suits pasted pages but not a form field.
+
+  // [CHF|Fr.] 34'900 | 34’900 | 34 900 | 34.900 [.–|.-|.00] [CHF|Fr.] [unit]
+  const TYPED_NUMBER = /^(?:(chf|fr\.?) ?)?(\d{1,3}(?:([' .])\d{3}(?:\3\d{3})*)?|\d+)(?:[.,](?:0{1,2}|[-–—]{1,2}))?(?: ?(chf|fr\.?))?(?: ?([a-z]+))?$/;
+
+  // Whole number with an optional unit from `units` (CHF only when money) → { n, unit } or null.
+  function typedNumber(raw, units, money) {
+    // \s also covers non-breaking and thin spaces (as in "34’900" copied from the page).
+    const t = String(raw ?? "").toLowerCase().replace(/[\u2018\u2019\u02bc`\u00b4]/g, "'").replace(/\s+/g, " ").trim();
+    if (!t || t.length > 40) return null;
+    const m = TYPED_NUMBER.exec(t);
+    if (!m || ((m[1] || m[4]) && !money) || (m[5] && !units.includes(m[5]))) return null;
+    const n = F.parseNumber(m[2].replace(/[' .]/g, ""));
+    return n === null ? null : { n, unit: m[5] || "" };
+  }
+
+  // Readers per field: { value } or { error: note under the field }.
+  const TYPED = {
+    price: (t) => typedChf(t, `Bitte nur den Betrag eintragen, z. B. ${F.number(34900)}.`),
+    newPrice: (t) => typedChf(t, `Bitte nur den Betrag eintragen, z. B. ${F.number(52300)}.`),
+    km(t) {
+      const r = typedNumber(t, ["km"], false);
+      if (!r) return { error: `Bitte nur die Kilometer eintragen, z. B. ${F.number(48500)}.` };
+      return r.n <= 1e7 ? { value: r.n } : { error: `Mehr als ${F.number(1e7)} km? Bitte prüfen.` };
+    },
+    ps(t) {
+      const r = typedNumber(t, ["ps", "kw"], false);
+      const ps = r && (r.unit === "kw" ? Math.round(r.n * KW_TO_PS) : r.n);
+      if (!r || ps <= 0) return { error: "Bitte PS oder kW eintragen, z. B. 150 oder 110 kW." };
+      return ps <= 10000 ? { value: ps } : { error: `Mehr als ${F.number(10000)} PS? Bitte prüfen.` };
+    },
+    firstReg(t) {
+      const value = typedMonthYear(t);
+      return value ? { value } : { error: "Bitte als MM.JJJJ eintragen, z. B. 03.2022." };
+    },
+    url(t) {
+      const value = L.safeUrl(t);
+      return value ? { value } : { error: "Nur https-Links – direkt aus der Adresszeile kopieren." };
+    },
+  };
+
+  function typedChf(t, hint) {
+    const r = typedNumber(t, [], true);
+    if (!r) {
+      // "64'900 exkl. MwSt": the box below the price says that.
+      if (/mwst|mehrwert|exkl|excl|zzgl|netto/i.test(t)) return { error: "Bitte nur den Betrag eintragen – für exkl. MwSt das Häkchen setzen." };
+      return { error: hint };
+    }
+    if (r.n <= 0) return { error: "Bitte einen Betrag über 0 eintragen." };
+    return r.n <= 1e9 ? { value: r.n } : { error: `Mehr als CHF ${F.number(1e9)}? Bitte prüfen.` };
+  }
+
+  // "03.2022", "3.2022", "03/2022", "2022-03" → "2022-03"; a year alone → July (as the listing import).
+  function typedMonthYear(raw) {
+    const t = String(raw ?? "").trim();
+    const month = (y, m) => (+y >= 1900 && +y <= 2099 ? `${y}-${String(+m).padStart(2, "0")}` : null);
+    let m = /^(0?[1-9]|1[0-2])[./](\d{4})$/.exec(t);
+    if (m) return month(m[2], m[1]);
+    m = /^(\d{4})-(0?[1-9]|1[0-2])$/.exec(t);
+    if (m) return month(m[1], m[2]);
+    m = /^(\d{4})$/.exec(t);
+    return m ? month(m[1], 7) : null;
+  }
+
+  // "1 Monat" / "12 Monate"; short "1 Mt." / "12 Mte" (function declarations: also used by the editor).
+  function monthsText(n) {
+    return n === 1 ? "1 Monat" : `${n} Monate`;
+  }
+
+  function mteText(n) {
+    return n === 1 ? "1 Mt." : `${n} Mte`;
+  }
 
   function estimateOpen() {
     return !$("#estimate-view").hidden;
@@ -1701,8 +1866,13 @@
     const stored = intSet(src.terms, 1, 120);
     const terms = stored.length ? stored : defaultTerms();
     const selectedTerm = terms.includes(src.selectedTerm) ? src.selectedTerm : middleTerm(terms);
+    // The wish keeps its km package (older states have none: then it was made at the current km).
+    // Its term may be deselected: the wish still counts for the other terms.
     const dr = src.dealerRequest;
-    const dealerRequest = isObj(dr) && terms.includes(dr.term) && F.isNum(dr.dIncl) ? { term: dr.term, dIncl: dr.dIncl } : null;
+    // Whole francs, as the field takes them (older versions also stored cents).
+    const dealerRequest = isObj(dr) && isInt(dr.term, 1, 120) && F.isNum(dr.dIncl) && Math.round(dr.dIncl) > 0
+      ? { term: dr.term, dIncl: Math.round(dr.dIncl), km: isInt(dr.km, 1, 20000) ? dr.km : kmPerMonth }
+      : null;
     const kms = intSet(src.transferKms, 1, 20000);
     return { v: 1, vehicle, kmPerMonth, terms, selectedTerm, dealerRequest, transferKms: kms.length ? kms : [kmPerMonth] };
   }
@@ -1731,19 +1901,69 @@
     }
   }
 
-  function computeEstimate() {
+  // A dealer wish is a dealer compensation for one term at one km package. The engine applies it
+  // exactly at that km (when its term is shown); every other km package – and the view while the
+  // wish's term is deselected – gets the factor of the estimate at the wish's km. So one wish gives
+  // the same prices in the view and in the offer, whichever km chip is selected.
+  function wishFactor() {
+    const wish = est.dealerRequest;
+    if (!wish) return { factor: 1, ignored: null };
     const s = state.settings;
-    return P.estimate(est.vehicle, { kmPerMonth: est.kmPerMonth, terms: est.terms, vatRate: s.defaults.vatRate, dealerRequest: est.dealerRequest }, s.pricing);
+    const terms = intSet([...est.terms, wish.term], 1, 120);
+    const at = P.estimate(est.vehicle, { kmPerMonth: wish.km, terms, vatRate: s.defaults.vatRate, dealerRequest: { term: wish.term, dIncl: wish.dIncl } }, s.pricing);
+    return { factor: at.dealerFactor, ignored: at.warnings.find((w) => w.code === "dealerRequestIgnored") || null };
   }
 
-  // Something changed: save soon, show the new result (typing waits for a short pause).
+  function estimateAt(km, factor) {
+    const s = state.settings;
+    const wish = est.dealerRequest;
+    const opts = { kmPerMonth: km, terms: est.terms, vatRate: s.defaults.vatRate };
+    if (wish && wish.km === km && est.terms.includes(wish.term)) {
+      return P.estimate(est.vehicle, { ...opts, dealerRequest: { term: wish.term, dIncl: wish.dIncl } }, s.pricing);
+    }
+    const f = factor || wishFactor();
+    if (f.factor !== 1) opts.dealerFactor = f.factor;
+    const res = P.estimate(est.vehicle, opts, s.pricing);
+    if (f.ignored && !res.warnings.some((w) => w.code === f.ignored.code)) res.warnings.push(f.ignored);
+    return res;
+  }
+
+  function computeEstimate() {
+    return estimateAt(est.kmPerMonth);
+  }
+
+  // Something changed: save soon, show the new result (typing waits for a short pause; "soon" =
+  // now, unless a press on a button is under way – see estRenderSoon).
   function estChanged(now) {
     scheduleEstimateSave();
-    if (now) renderEstimateResult();
+    if (now === "soon") estRenderSoon();
+    else if (now) renderEstimateResult();
     else {
       clearTimeout(estRenderTimer);
       estRenderTimer = setTimeout(renderEstimateResult, 250);
     }
+  }
+
+  // Leaving a field re-renders the result (marks, "Bitte prüfen", the wish). When that happens
+  // because a button is being pressed, the page must not move before the click lands: the render
+  // waits for the click (or half a second).
+  let estPointerDown = false;
+  let estDeferred = null;
+  function estRenderSoon() {
+    if (!estPointerDown) {
+      renderEstimateResult();
+      return;
+    }
+    if (estDeferred) return;
+    const flush = () => {
+      if (!estDeferred) return;
+      clearTimeout(estDeferred.timer);
+      document.removeEventListener("click", estDeferred.onClick, true);
+      estDeferred = null;
+      renderEstimateResult();
+    };
+    estDeferred = { onClick: () => setTimeout(flush, 0), timer: setTimeout(flush, 500) };
+    document.addEventListener("click", estDeferred.onClick, true);
   }
 
   function openListing(url) {
@@ -1785,7 +2005,11 @@
     delete document.body.dataset.mode;
     $("#estimate-button").setAttribute("aria-pressed", "false");
     estTransferOpen = false;
+    estTransferIndicative = true;
     estPaste = noPasteStatus();
+    estUnreadable.clear();
+    estVehicleGen += 1;
+    estViewGen += 1;
     window.scrollTo(0, opts?.restoreScroll === false ? 0 : estScrollY);
     // The preview was hidden: paginate and scale it again.
     schedulePreview(0);
@@ -1799,6 +2023,10 @@
     const focusId = active && view.contains(active) && active.id ? active.id : "";
     const pending = $("#est-paste")?.value || "";
     fieldCounter = 5000;
+    // The new inputs show the values in use, so nothing is unreadable any more.
+    estUnreadable.clear();
+    estVehicleGen += 1;
+    estViewGen += 1;
     view.replaceChildren(
       estHead(),
       h("div", { class: "est-layout" },
@@ -1879,38 +2107,70 @@
       noteKey ? h("div", { class: "est-notes", id: `est-notes-${noteKey}` }) : null);
   }
 
-  // Red mark for unreadable input; aria-invalid also covers a "Bitte prüfen" warning (est-invalid).
-  function markUnreadable(input, bad) {
-    input.classList.toggle("is-invalid", bad);
-    if (bad || input.classList.contains("est-invalid")) input.setAttribute("aria-invalid", "true");
-    else input.removeAttribute("aria-invalid");
+  // A field's text cannot be read (note) or can again (null): marks the field and blocks or frees
+  // transfer and copy at once; "Bitte prüfen" follows with the next render.
+  function setUnreadable(key, note) {
+    const had = estUnreadable.has(key);
+    if (note) estUnreadable.set(key, note);
+    else estUnreadable.delete(key);
+    if (!had && !note) return;
+    if (key === "dealer") renderDealerNotes();
+    else renderFieldNotes();
+    renderActions();
   }
 
-  // A number field that keeps the last valid value: unreadable input is marked and not stored.
-  function estNumberField(id, value, parse, onValue, attrs) {
-    return estTextInput(id, value, (raw, input) => {
-      const t = raw.trim();
-      const n = t ? parse(t) : null;
-      const bad = t !== "" && n === null;
-      markUnreadable(input, bad);
-      if (!bad) onValue(n);
-    }, attrs);
-  }
-
-  // A field that only reads complete input (date, link): no mark while typing, checked on leaving.
-  function estLaterField(id, value, parse, onValue, attrs) {
-    const input = estTextInput(id, value, (raw) => {
-      const t = raw.trim();
-      const v = t ? parse(t) : "";
-      if (!t || v) {
-        markUnreadable(input, false);
-        onValue(v || "");
-      }
-    }, attrs);
-    input.addEventListener("change", () => {
+  // A typed value (price, km, PS, first registration, link), read as a whole by TYPED[key]. A
+  // readable value counts at once. An unreadable one is marked when the field is left, on Enter or
+  // after a pause; then the value from before the edit counts again – never a valid prefix typed on
+  // the way ("71O" passes "71") – or, for the link, none. The field keeps the text to fix it.
+  function estValueField(key, shown, attrs, onApply) {
+    const input = h("input", { class: "input", type: "text", id: EST_INPUT[key], value: shown, autocomplete: "off", ...attrs });
+    const empty = key === "firstReg" || key === "url" ? "" : null;
+    const gen = estVehicleGen;
+    let before = est.vehicle[key];
+    let timer = 0;
+    const apply = (value) => {
+      est.vehicle[key] = value;
+      onApply?.(value);
+    };
+    const read = () => {
       const t = input.value.trim();
-      markUnreadable(input, t !== "" && !parse(t));
+      return t ? TYPED[key](t) : { value: empty };
+    };
+    // explicit: Enter or leaving the field – a readable value becomes the one to come back to.
+    const commit = (explicit) => {
+      clearTimeout(timer);
+      timer = 0;
+      if (gen !== estVehicleGen) return; // replaced meanwhile (paste, "Leeren", other tab)
+      const r = read();
+      if (r.error) {
+        apply(key === "url" ? "" : before);
+        setUnreadable(key, r.error);
+        estChanged("soon");
+      } else if (explicit) {
+        before = r.value;
+      }
+    };
+    input.addEventListener("focus", () => {
+      if (!estUnreadable.has(key)) before = est.vehicle[key];
     });
+    input.addEventListener("input", () => {
+      clearTimeout(timer);
+      const r = read();
+      if (r.error) {
+        timer = setTimeout(() => commit(false), TYPE_PAUSE);
+        return;
+      }
+      setUnreadable(key, null);
+      apply(r.value);
+      estChanged();
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      commit(true);
+      if (estRenderTimer) renderEstimateResult();
+    });
+    input.addEventListener("change", () => commit(true));
     return input;
   }
 
@@ -1955,14 +2215,19 @@
       h("p", { class: "est-fine", text: "Safari: Darstellung → Favoritenleiste einblenden, dann ziehen. Handy & Tablet: geht dort nicht – Text kopieren oder Felder ausfüllen." }));
   }
 
-  // "✓ Gefunden: Preis, Erstzulassung … · fehlt: Neupreis"
-  function foundSummary(taken) {
+  // "✓ Gefunden: Preis, Erstzulassung … · fehlt: Neupreis" – "fehlt" names what this listing did
+  // not have (not what is still empty: a value kept from before may belong to another car).
+  function foundSummary(taken, isNew, newCar) {
     const names = FOUND_ORDER.filter(([f]) => taken.includes(f)).map(([, label]) => label);
     if (!names.length) return "";
-    const v = est.vehicle;
-    const needed = v.isNew ? ["price", "ps", "newPrice"] : ["price", "firstReg", "km", "ps", "newPrice"];
-    const missing = FOUND_ORDER.filter(([f]) => needed.includes(f) && (v[f] === null || v[f] === "")).map(([, label]) => label);
-    return `✓ Gefunden: ${names.join(", ")}${missing.length ? ` · fehlt: ${missing.join(", ")}` : ""}`;
+    const needed = isNew ? ["price", "km", "ps", "fuel", "newPrice"] : ["price", "firstReg", "km", "ps", "fuel", "newPrice"];
+    const missing = FOUND_ORDER.filter(([f]) => needed.includes(f) && !taken.includes(f)).map(([, label]) => label);
+    return `${newCar ? "✓ Neues Auto erkannt – gefunden" : "✓ Gefunden"}: ${names.join(", ")}${missing.length ? ` · fehlt: ${missing.join(", ")}` : ""}`;
+  }
+
+  // Data about the car in the fields (the link alone is none).
+  function vehicleHasData(v) {
+    return EST_FIELDS.some((f) => f !== "url" && f !== "isNew" && f !== "priceVatExcl" && v[f] !== "" && v[f] !== null);
   }
 
   // Pasted or typed: a single link (stored, hints for the name) or the listing text (parsed; only
@@ -1982,17 +2247,33 @@
         renderPasteStatus();
         return;
       }
+      // Another listing's link while the fields hold a car: most likely another car.
+      const cur = est.vehicle;
+      let onlyLink = false;
+      if (cur.url && url !== cur.url && vehicleHasData(cur)) {
+        if (confirm("Neues Inserat – Felder vom vorherigen Auto leeren?")) {
+          est.vehicle = emptyEstVehicle();
+          est.dealerRequest = null;
+        } else {
+          onlyLink = true;
+        }
+      }
       est.vehicle.url = url;
       const hint = L.hintsFromUrl(url);
-      if (!est.vehicle.title.trim() && hint.make) est.vehicle.title = [hint.make, hint.model].filter(Boolean).join(" ");
-      estPaste = { ...noPasteStatus(), text: "✓ Link gespeichert. AutoScout24 und Autolina sperren automatische Abrufe – darum holst du die Daten direkt im Browser: per Kopieren & Einfügen oder mit dem Lesezeichen-Knopf.", link: url };
+      if (!onlyLink && !est.vehicle.title.trim() && hint.make) est.vehicle.title = [hint.make, hint.model].filter(Boolean).join(" ");
+      estPaste = { ...noPasteStatus(), text: "✓ Link gespeichert. AutoScout24 und Autolina sperren automatische Abrufe – darum holst du die Daten direkt im Browser: am Computer per Kopieren & Einfügen oder Lesezeichen-Knopf, am Handy Felder unten ausfüllen.", link: url };
     } else {
       const result = L.parseText(value, est.vehicle.url);
       const taken = result.found.filter((f) => EST_FIELDS.includes(f));
+      // Another car (its price, first registration or km differ from the ones filled in): start
+      // from an empty vehicle, so nothing of the previous car stays – not its link either.
+      const cur = est.vehicle;
+      const newCar = ["price", "firstReg", "km"].some((f) => taken.includes(f) && cur[f] !== null && cur[f] !== "" && result.vehicle[f] !== cur[f]);
+      if (newCar) est.vehicle = emptyEstVehicle();
       for (const f of taken) est.vehicle[f] = result.vehicle[f];
       // A new listing: an earlier dealer wish belongs to another car.
       if (taken.length) est.dealerRequest = null;
-      const summary = foundSummary(taken);
+      const summary = foundSummary(taken, est.vehicle.isNew, newCar);
       estPaste = { ...noPasteStatus(), text: summary || "Keine Fahrzeugdaten gefunden – bitte Felder ausfüllen.", warn: !summary, notes: result.warnings.map((w) => w.text) };
     }
     if (area) area.value = "";
@@ -2017,8 +2298,11 @@
 
   // ---- card 2: the vehicle
 
+  // The new inputs show the values in use: what could not be read there is gone.
   function rebuildVehicleCard() {
     const card = $("#est-vehicle-card");
+    for (const key of [...estUnreadable.keys()]) if (key !== "dealer") estUnreadable.delete(key);
+    estVehicleGen += 1;
     if (card) card.replaceWith(estVehicleCard());
   }
 
@@ -2035,26 +2319,19 @@
         input.addEventListener("change", () => input.checked && put("isNew", value === "new", true));
         return h("label", {}, input, h("span", { text: label }));
       }));
-    const firstReg = estLaterField(EST_INPUT.firstReg, monthYearText(v.firstReg), L.parseMonthYear, (value) => put("firstReg", value), { placeholder: "MM.JJJJ" });
-    const km = estNumberField(EST_INPUT.km, v.km === null ? "" : F.number(v.km), L.parseKm, (n) => put("km", n), { inputmode: "numeric", placeholder: "z. B. 41'200" });
-    const ps = estNumberField(EST_INPUT.ps, v.ps === null ? "" : String(v.ps), (t) => {
-      const n = L.parsePower(t);
-      return n > 0 ? n : null;
-    }, (n) => put("ps", n), { placeholder: "z. B. 190 oder 140 kW" });
+    const firstReg = estValueField("firstReg", monthYearText(v.firstReg), { placeholder: "MM.JJJJ" });
+    const km = estValueField("km", v.km === null ? "" : F.number(v.km), { inputmode: "numeric", placeholder: `z. B. ${F.number(41200)}` });
+    const ps = estValueField("ps", v.ps === null ? "" : String(v.ps), { placeholder: "z. B. 190 oder 140 kW" });
     const fuel = estSelect(EST_INPUT.fuel, FUEL_OPTIONS, v.fuel, (value) => put("fuel", value, true));
     const gearbox = estSelect(EST_INPUT.gearbox, GEARBOX_OPTIONS, v.gearbox, (value) => put("gearbox", value, true));
-    const chf = (t) => {
-      const n = L.parseChf(t);
-      return n > 0 ? n : null;
-    };
-    const price = estNumberField(EST_INPUT.price, v.price === null ? "" : F.number(v.price), chf, (n) => put("price", n), { inputmode: "decimal", placeholder: "z. B. 34'900", "aria-required": "true" });
+    const price = estValueField("price", v.price === null ? "" : F.number(v.price), { inputmode: "decimal", placeholder: `z. B. ${F.number(34900)}`, "aria-required": "true" });
     const vatExcl = checkboxWithId("est-f-vatexcl", "Preis ist exkl. MwSt", v.priceVatExcl, (checked) => put("priceVatExcl", checked, true));
-    const newPrice = estNumberField(EST_INPUT.newPrice, v.newPrice === null ? "" : F.number(v.newPrice), chf, (n) => put("newPrice", n), { inputmode: "decimal" });
-    const url = estLaterField(EST_INPUT.url, v.url, L.safeUrl, (value) => {
-      est.vehicle.url = value;
-      scheduleEstimateSave();
-      $("#est-open-link").disabled = !value;
-    }, { type: "url", inputmode: "url", placeholder: "https://…" });
+    const newPrice = estValueField("newPrice", v.newPrice === null ? "" : F.number(v.newPrice), { inputmode: "decimal" });
+    // A link that is not accepted is not kept either: the ↗ button never opens an old one.
+    const url = estValueField("url", v.url, { type: "url", inputmode: "url", placeholder: "https://…" }, (value) => {
+      const btn = document.getElementById("est-open-link");
+      if (btn) btn.disabled = !value;
+    });
     const open = h("button", { type: "button", class: "btn btn-sm btn-icon est-open", id: "est-open-link", "aria-label": "Inserat öffnen", title: "Inserat öffnen", text: "↗", disabled: !v.url });
     open.addEventListener("click", () => openListing(est.vehicle.url));
 
@@ -2072,33 +2349,36 @@
         estField("Getriebe", gearbox, null)),
       estField("Preis im Inserat (CHF, inkl. MwSt)", price, "price", { required: true, extra: vatExcl }),
       estField("Neupreis / Katalogpreis (CHF)", newPrice, "newPrice", { hint: "Echten Neupreis eintragen – macht Versicherung und Unterhalt genauer." }),
-      estField("Link zum Inserat", h("div", { class: "inline-row" }, url, open), null, { inputId: EST_INPUT.url }));
+      estField("Link zum Inserat", h("div", { class: "inline-row" }, url, open), "url", { inputId: EST_INPUT.url }));
   }
 
-  // Warnings of the estimate at their fields: fix → marked input + note, info → hint.
+  // Warnings of the estimate at their fields: fix → marked input + note, info → hint. Text that
+  // cannot be read is marked the same way, with its own note (the warnings belong to the old value).
   function renderFieldNotes(res) {
     const result = res || lastEstimate;
-    if (!result) return;
-    const hasPrice = result.vehicle.price !== null;
+    const hasPrice = Boolean(result) && result.vehicle.price !== null;
     for (const key of NOTE_FIELDS) {
       const box = document.getElementById(`est-notes-${key}`);
       const input = document.getElementById(EST_INPUT[key]);
       if (!box || !input) continue;
-      const notes = hasPrice ? result.warnings.filter((w) => w.field === key) : [];
-      const fix = notes.some((w) => w.level === "fix");
+      const unreadable = estUnreadable.get(key);
+      const notes = hasPrice && !unreadable ? result.warnings.filter((w) => w.field === key) : [];
+      const fix = Boolean(unreadable) || notes.some((w) => w.level === "fix");
       const items = notes.map((w) => h("span", { class: w.level === "fix" ? "est-field-note" : "field-hint", text: w.text }));
+      if (unreadable) items.push(h("span", { class: "est-field-note", text: unreadable }));
       // "140 kW" → show what was read.
-      if (key === "ps" && /kw/i.test(input.value) && est.vehicle.ps) items.unshift(h("span", { class: "field-hint", text: `= ${F.number(est.vehicle.ps)} PS` }));
+      else if (key === "ps" && /kw/i.test(input.value) && est.vehicle.ps) items.unshift(h("span", { class: "field-hint", text: `= ${F.number(est.vehicle.ps)} PS` }));
       box.replaceChildren(...items);
       input.classList.toggle("est-invalid", fix);
-      if (fix || input.classList.contains("is-invalid")) input.setAttribute("aria-invalid", "true");
+      if (fix) input.setAttribute("aria-invalid", "true");
       else input.removeAttribute("aria-invalid");
     }
-    // New car: the first registration only counts when it is old (then it has a warning).
+    // New car: the first registration only counts when it is old (then it has a warning) – or when
+    // its text cannot be read (it holds up the transfer, so it must stay visible).
     const reg = document.getElementById("est-wrap-firstReg");
-    if (reg) reg.hidden = est.vehicle.isNew && !(hasPrice && result.warnings.some((w) => w.field === "firstReg" && w.level === "fix"));
+    if (reg) reg.hidden = est.vehicle.isNew && !estUnreadable.has("firstReg") && !(hasPrice && result.warnings.some((w) => w.field === "firstReg" && w.level === "fix"));
     const newPrice = document.getElementById(EST_INPUT.newPrice);
-    if (newPrice) newPrice.placeholder = result.newPriceEstimated && F.isNum(result.newPriceUsed) ? `≈ ${F.number(result.newPriceUsed)} (geschätzt)` : "z. B. 52'300";
+    if (newPrice) newPrice.placeholder = result?.newPriceEstimated && F.isNum(result.newPriceUsed) ? `≈ ${F.number(result.newPriceUsed)} (geschätzt)` : `z. B. ${F.number(52300)}`;
   }
 
   // ---- card 3: subscription options
@@ -2137,8 +2417,7 @@
     }
     est.terms = on ? est.terms.filter((t) => t !== term) : [...est.terms, term].sort((a, b) => a - b);
     if (!est.terms.includes(est.selectedTerm)) est.selectedTerm = middleTerm(est.terms);
-    // A wish for a term that is no longer shown would be ignored silently.
-    if (est.dealerRequest && !est.terms.includes(est.dealerRequest.term)) est.dealerRequest = null;
+    // A wish whose term is deselected stays: its factor still applies to the other terms.
     $(`#est-term-${term}`)?.setAttribute("aria-pressed", String(!on));
     estChanged(true);
   }
@@ -2152,22 +2431,32 @@
       btn.addEventListener("click", onClick);
       return btn;
     };
-    const valid = (n) => n !== null && n >= 100 && n <= 20000;
-    let kmBefore = est.kmPerMonth;
-    const other = numberInput(null, (n) => {
-      if (valid(n)) setKm(Math.round(n), false);
-      // Field emptied again: back to the km chosen before typing.
-      else if (n === null) setKm(kmBefore, false);
-    }, { class: "chip-add est-km-other", id: "est-km-other", placeholder: "Andere km", "aria-label": "Andere km", inputmode: "numeric" });
+    // 100–20'000 km. kmChip: the km chosen before anything was typed here (back to it when the
+    // field is emptied). kmFocus: the km in use when the field got the focus – it counts while the
+    // input is invalid, never a valid prefix typed on the way ("25000" passes "2500").
+    let kmChip = est.kmPerMonth;
+    let kmFocus = est.kmPerMonth;
+    const other = h("input", { class: "chip-add est-km-other", type: "text", id: "est-km-other", placeholder: "Andere km", "aria-label": "Andere km", inputmode: "numeric", autocomplete: "off" });
+    const readOther = () => {
+      const raw = other.value.trim();
+      if (!raw) return { empty: true };
+      const r = typedNumber(raw, ["km"], false);
+      return r && r.n >= 100 && r.n <= 20000 ? { km: r.n } : { bad: true };
+    };
+    other.addEventListener("input", () => {
+      const r = readOther();
+      if (!r.bad) other.classList.remove("is-invalid");
+      setKm(r.km || (r.empty ? kmChip : kmFocus), false);
+    });
     other.addEventListener("focus", () => {
-      if (!other.value.trim()) kmBefore = est.kmPerMonth;
+      kmFocus = est.kmPerMonth;
+      if (!other.value.trim()) kmChip = est.kmPerMonth;
     });
     other.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && estRenderTimer) renderEstimateResult();
     });
     other.addEventListener("change", () => {
-      const raw = other.value.trim();
-      other.classList.toggle("is-invalid", raw !== "" && !valid(F.parseNumber(raw)));
+      other.classList.toggle("is-invalid", Boolean(readOther().bad));
     });
     return h("section", { class: "card est-card", id: "est-abo-card", "aria-labelledby": "est-c3" },
       h("div", { class: "card-head" }, h("h2", { class: "card-title", id: "est-c3", text: "3 · Abo" })),
@@ -2185,7 +2474,7 @@
   // ---- result column
 
   function estResultColumn() {
-    const dealer = estTextInput(EST_INPUT.dealer, "", onDealerInput, { inputmode: "decimal", "aria-describedby": "est-dealer-hint est-notes-dealer" });
+    const dealer = dealerInput();
     const transfer = h("button", { type: "button", class: "btn btn-primary", id: "est-transfer-toggle", "aria-expanded": "false", "aria-controls": "est-transfer", text: "In Offerte übernehmen…" });
     transfer.addEventListener("click", () => {
       estTransferOpen = !estTransferOpen;
@@ -2211,33 +2500,79 @@
       h("div", { class: "est-copy", id: "est-copy", hidden: true }));
   }
 
-  // "Händler verlangt": a wish for the selected term (empty = the proposal). The engine scales all
-  // terms by the same factor; a wish it cannot use comes back as the warning dealerRequestIgnored.
-  function onDealerInput(raw, input) {
-    const t = raw.trim();
-    const term = est.selectedTerm;
-    if (!t) {
-      markUnreadable(input, false);
-      if (est.dealerRequest?.term === term) {
-        est.dealerRequest = null;
-        estChanged();
+  // "Händler verlangt": a wish for the selected term at the selected km (empty = the proposal). The
+  // engine scales all terms by the same factor; a wish it cannot use comes back as the warning
+  // dealerRequestIgnored. The wish applies on Enter, when the field is left or after a pause – not
+  // for every partial amount typed on the way ("1'2" is no wish of CHF 12).
+  function dealerInput() {
+    const input = h("input", { class: "input", type: "text", id: EST_INPUT.dealer, autocomplete: "off", inputmode: "decimal", "aria-describedby": "est-dealer-hint est-notes-dealer" });
+    const gen = estViewGen;
+    let before = est.dealerRequest;
+    let timer = 0;
+    const commit = (explicit) => {
+      clearTimeout(timer);
+      timer = 0;
+      if (gen !== estViewGen) return; // replaced meanwhile
+      const t = input.value.trim();
+      const term = est.selectedTerm;
+      const km = est.kmPerMonth;
+      const wish = est.dealerRequest;
+      const r = t ? typedChf(t, DEALER_UNREADABLE) : null;
+      if (!t) {
+        setUnreadable("dealer", null);
+        // Empty: no wish for this term and km (a wish made elsewhere stays).
+        if (wish && wish.term === term && wish.km === km) est.dealerRequest = null;
+      } else if (r.error) {
+        // The wish from before this edit counts again, and transfer and copy wait for a readable one.
+        est.dealerRequest = before;
+        estDealerCtx = `${term}|${km}`;
+        setUnreadable("dealer", DEALER_UNREADABLE);
+      } else {
+        setUnreadable("dealer", null);
+        est.dealerRequest = { term, dIncl: r.value, km };
       }
-      return;
-    }
-    const n = L.parseChf(t);
-    markUnreadable(input, n === null);
-    if (n === null) return;
-    est.dealerRequest = { term, dIncl: n };
-    estChanged();
+      if (explicit && !r?.error) before = est.dealerRequest;
+      estChanged("soon");
+    };
+    input.addEventListener("focus", () => {
+      if (!estUnreadable.has("dealer")) before = est.dealerRequest;
+    });
+    input.addEventListener("input", () => {
+      clearTimeout(timer);
+      const t = input.value.trim();
+      // Readable again: the mark goes at once; the amount itself waits for the pause.
+      if (!t || !typedChf(t, DEALER_UNREADABLE).error) setUnreadable("dealer", null);
+      timer = setTimeout(() => commit(false), TYPE_PAUSE);
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") commit(true);
+    });
+    input.addEventListener("change", () => commit(true));
+    // A "Bitte prüfen" item held back while typing shows up once the field is left.
+    input.addEventListener("blur", () => {
+      if (estDealerHidden) estRenderSoon();
+    });
+    return input;
+  }
+
+  // Note under "Händler verlangt": its text cannot be read, or the engine did not use the wish.
+  function renderDealerNotes(res) {
+    const result = res || lastEstimate;
+    const input = document.getElementById(EST_INPUT.dealer);
+    const box = $("#est-notes-dealer");
+    if (!input || !box) return;
+    const note = estUnreadable.get("dealer") || (result?.warnings.find((w) => w.code === "dealerRequestIgnored")?.text ?? "");
+    box.replaceChildren(...(note ? [h("span", { class: "est-field-note", text: note })] : []));
+    input.classList.toggle("est-invalid", Boolean(note));
+    if (note) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
   }
 
   function removeDealerAdjustment() {
     est.dealerRequest = null;
+    estUnreadable.delete("dealer");
     const input = document.getElementById(EST_INPUT.dealer);
-    if (input) {
-      input.value = "";
-      input.classList.remove("is-invalid");
-    }
+    if (input) input.value = "";
     estChanged(true);
     input?.focus({ preventScroll: true });
   }
@@ -2259,8 +2594,9 @@
     if (v.firstReg && !regFuture && (!v.isNew || res.a0 > 0)) parts.push(`EZ\u00a0${monthYearText(v.firstReg)} (${age(res.a0)}\u00a0J.)`);
     else if (v.firstReg && !v.isNew) parts.push(`EZ\u00a0${monthYearText(v.firstReg)}`);
     if (!v.isNew && (!v.firstReg || regFuture) && res.a0 > 0) parts.push(`Alter ≈\u00a0${age(res.a0)}\u00a0J. (geschätzt)`);
-    if (v.km !== null) parts.push(`${F.number(v.km)}\u00a0km`);
-    else if (!v.isNew && res.k0 > 0) parts.push(`≈\u00a0${F.number(res.k0)}\u00a0km (geschätzt)`);
+    // Used car without km (empty or 0): the engine estimates them from the age – show those, roughly.
+    if (kmEstimated(res)) parts.push(`≈\u00a0${F.number(Math.max(1000, Math.round(res.k0 / 1000) * 1000))}\u00a0km (geschätzt)`);
+    else if (v.km !== null) parts.push(`${F.number(v.km)}\u00a0km`);
     if (v.ps) parts.push(`${F.number(v.ps)}\u00a0PS`);
     if (v.fuel) parts.push(FUEL_OPTIONS.find(([key]) => key === v.fuel)[1]);
     if (est.vehicle.gearbox) parts.push(GEARBOX_OPTIONS.find(([key]) => key === est.vehicle.gearbox)[1]);
@@ -2271,11 +2607,61 @@
     return parts.length ? [v.isNew ? "Neu" : "Occasion", ...parts].join("\u00a0· ") : "";
   }
 
+  // Used car with km empty or 0: the engine estimated them from the age.
+  function kmEstimated(res) {
+    return !res.vehicle.isNew && !(res.vehicle.km > 0) && res.k0 > 0;
+  }
+
   // What a click on a "Bitte prüfen" item does.
   function warningAction(w) {
     if (w.code === "dealerRequestIgnored") return () => focusEstInput(EST_INPUT.dealer);
     if (w.code === "vatFallback") return () => openSettings("defaults");
     return EST_INPUT[w.field] ? () => focusEstInput(EST_INPUT[w.field]) : null;
+  }
+
+  // "Bitte prüfen": text that cannot be read first, then the estimate's fix warnings (without a
+  // price only the unreadable fields). While the wish is typed, its items wait (no flicker).
+  function estFixes(res) {
+    const dealerTyping = document.activeElement?.id === EST_INPUT.dealer;
+    const items = [...estUnreadable.keys()].map((key) => ({
+      code: `unreadable-${key}`,
+      field: key,
+      level: "fix",
+      text: key === "dealer" ? DEALER_UNREADABLE : `${EST_LABEL[key]}: Eingabe bitte prüfen.`,
+    }));
+    if (res.vehicle.price !== null) items.push(...res.warnings.filter((w) => w.level === "fix"));
+    const unique = items.filter((w, i) => items.findIndex((x) => x.text === w.text) === i);
+    const shown = unique.filter((w) => !(dealerTyping && (w.code === "dealerRequestIgnored" || w.code === "unreadable-dealer")));
+    estDealerHidden = shown.length !== unique.length;
+    return shown;
+  }
+
+  // Why transfer and copy are not possible ("" = they are).
+  function estBlocked(res) {
+    if (state.settings.pricing.example) return "Erst echte Werte importieren";
+    if (estUnreadable.size) return "Eingaben prüfen";
+    if (!res || res.vehicle.price === null) return "Zuerst den Preis im Inserat eintragen";
+    // The engine fell back to 8.1 %, the offer would use the stored rate: they would not match.
+    if (res.warnings.some((w) => w.code === "vatFallback")) return "MwSt-Satz in den Einstellungen prüfen";
+    if (!res.ok) return "Keine gültigen Preise – bitte Eingaben prüfen";
+    return "";
+  }
+
+  function renderActions(res) {
+    const transfer = $("#est-transfer-toggle");
+    const copy = $("#est-copy-button");
+    if (!transfer || !copy) return;
+    const blocked = estBlocked(res || lastEstimate);
+    for (const btn of [transfer, copy]) {
+      btn.disabled = Boolean(blocked);
+      if (blocked) btn.title = blocked;
+      else btn.removeAttribute("title");
+    }
+    if (blocked && estTransferOpen) {
+      estTransferOpen = false;
+      renderTransferPanel();
+    }
+    if (blocked) $("#est-copy").hidden = true;
   }
 
   function focusEstInput(id) {
@@ -2316,7 +2702,7 @@
             h("th", { scope: "col", class: "est-num", title: "Dealer Compensation – deckt Wertverlust, Zins, Unterhalt, Steuern, Einlösung", text: "Händler\u00advergütung inkl. MwSt" }))), // soft hyphen: fits narrow phones
         h("tbody", {}, res.rows.map((row) => {
           const selected = row.term === est.selectedTerm;
-          const btn = h("button", { type: "button", class: "est-term", id: `est-row-${row.term}`, "aria-pressed": selected ? "true" : "false", text: `${row.term} Mte` });
+          const btn = h("button", { type: "button", class: "est-term", id: `est-row-${row.term}`, "aria-pressed": selected ? "true" : "false", text: mteText(row.term) });
           btn.addEventListener("click", () => selectTerm(row.term));
           return h("tr", { class: selected ? "is-selected" : null },
             h("th", { scope: "row" }, btn),
@@ -2337,23 +2723,39 @@
     const active = document.activeElement;
     const refocus = active && main.contains(active) && active.id ? active.id : "";
 
+    // An unreadable wish belongs to the term and km it was typed for.
+    if (estUnreadable.has("dealer") && estDealerCtx !== `${est.selectedTerm}|${est.kmPerMonth}`) {
+      estUnreadable.delete("dealer");
+      const dealer = document.getElementById(EST_INPUT.dealer);
+      if (dealer && document.activeElement !== dealer) dealer.value = "";
+    }
+
     const parts = [];
-    if (p.example) {
+    if (p.example && p.importedAt) {
+      // Imported, then unticked under "Werte sind geprüft": no example values, but not cleared either.
+      const settingsBtn = button("Einstellungen öffnen", () => openSettings("pricing"), "btn-primary btn-sm", "est-open-settings");
+      parts.push(h("div", { class: "est-banner", role: "note" },
+        h("p", { text: `Kalkulation «${p.label}» ist als ungeprüft markiert – Übernahme gesperrt.` }),
+        settingsBtn));
+    } else if (p.example) {
       const importBtn = button("Werte importieren", () => pickFile(importSettings), "btn-primary btn-sm", "est-import");
       parts.push(h("div", { class: "est-banner", role: "note" },
-        h("p", { text: "Beispielwerte – keine echten CARIFY-Zahlen. Importiere zuerst die Datei «carify-preisschaetzung.json» (intern abgelegt)." }),
+        h("p", { text: "Beispielwerte – keine echten CARIFY-Zahlen. Importiere zuerst die Kalkulations-Datei (carify-preisschaetzung…json, intern abgelegt)." }),
         importBtn));
     }
     const readback = readbackText(res);
     if (readback) parts.push(h("p", { class: "est-readback", text: readback }));
+    const fixes = estFixes(res);
+    if (fixes.length) parts.push(estChecklist(fixes));
     if (!hasPrice) {
       parts.push(h("p", { class: "empty est-empty", text: "Füg ein Inserat ein oder gib den Preis ein – dann siehst du hier Kundenpreis und Händlervergütung pro Laufzeit." }));
     } else {
-      const fixes = res.warnings.filter((w) => w.level === "fix");
-      if (fixes.length) parts.push(estChecklist(fixes));
       if (res.errors.length) parts.push(h("p", { class: "est-error", text: res.errors.join(" ") }));
       if (res.dealerAdjustPct !== 0) {
-        const chip = h("button", { type: "button", class: "chip est-adjust", title: "Anpassung entfernen – wieder der Vorschlag", text: `Händlervergütung ${signed(res.dealerAdjustPct, F.decimal(Math.abs(res.dealerAdjustPct)))} % angepasst ✕` });
+        // A wish made at another km package: say where it comes from.
+        const wish = est.dealerRequest;
+        const elsewhere = wish && wish.km !== est.kmPerMonth ? ` · Wunsch bei ${F.number(wish.km)} km` : "";
+        const chip = h("button", { type: "button", class: "chip est-adjust", title: "Anpassung entfernen – wieder der Vorschlag", text: `Händlervergütung ${signed(res.dealerAdjustPct, F.decimal(Math.abs(res.dealerAdjustPct)))} % angepasst${elsewhere} ✕` });
         chip.addEventListener("click", removeDealerAdjustment);
         parts.push(h("div", { class: "est-adjust-row" }, chip));
       }
@@ -2373,26 +2775,13 @@
     foot.hidden = !row;
     foot.textContent = `${EST_FOOT} Werte: ${p.label}${p.importedAt ? ` · importiert ${F.date(p.importedAt)}` : ""}.`;
 
-    let blocked = "";
-    if (p.example) blocked = "Erst echte Werte importieren";
-    else if (!hasPrice) blocked = "Zuerst den Preis im Inserat eintragen";
-    else if (!res.ok) blocked = "Keine gültigen Preise – bitte Eingaben prüfen";
-    for (const btn of [$("#est-transfer-toggle"), $("#est-copy-button")]) {
-      btn.disabled = Boolean(blocked);
-      if (blocked) btn.title = blocked;
-      else btn.removeAttribute("title");
-    }
-    if (blocked && estTransferOpen) {
-      estTransferOpen = false;
-      renderTransferPanel();
-    }
-    if (blocked) $("#est-copy").hidden = true;
+    renderActions(res);
 
     clearTimeout(estLiveTimer);
     estLiveTimer = setTimeout(() => {
       const live = $("#est-live");
       if (!live) return;
-      live.textContent = row && F.isNum(row.pExcl) ? `${row.term} Mte: Kundenpreis ${F.chf(row.pExcl)} exkl. MwSt, Händlervergütung ${F.chf(row.dIncl)} inkl. MwSt.` : "";
+      live.textContent = row && F.isNum(row.pExcl) ? `${mteText(row.term)}: Kundenpreis ${F.chf(row.pExcl)} exkl. MwSt, Händlervergütung ${F.chf(row.dIncl)} inkl. MwSt.` : "";
     }, 600);
   }
 
@@ -2403,14 +2792,14 @@
     if (!row) return;
     const p = state.settings.pricing;
     const c = row.partsChf;
-    $("#est-bd-title").textContent = `Aufschlüsselung ${row.term} Monate`;
+    $("#est-bd-title").textContent = `Aufschlüsselung ${monthsText(row.term)}`;
     const line = (label, detail, amount, cls) => h("div", { class: `est-bd-row ${cls || ""}` },
       h("dt", {}, label, detail ? h("span", { class: "est-bd-detail", text: ` ${detail}` }) : null),
       h("dd", { text: amount }));
     const amount = (n) => (F.isNum(n) ? F.number(n) : "–");
     const change = row.startNet > 0 ? Math.round((row.endNet / row.startNet - 1) * 100) : 0;
     const body = [
-      h("p", { class: "est-bd-context", text: `Fahrzeugwert netto: ${F.chf(Math.round(row.startNet))} heute → ≈ ${F.number(Math.round(row.endNet))} nach ${row.term} Mt. (${signed(change, String(Math.abs(change)))} %)` }),
+      h("p", { class: "est-bd-context", text: `Fahrzeugwert netto: ${F.chf(Math.round(row.startNet))} heute → ≈ ${F.number(Math.round(row.endNet))} nach ${mteText(row.term)} (${signed(change, String(Math.abs(change)))} %)` }),
       h("h3", { class: "est-bd-head", text: "Händlervergütung" }),
       h("dl", { class: "est-bd-list" },
         line("Wertverlust", p.depreciationCoveragePct !== 100 ? `(${F.decimal(p.depreciationCoveragePct)} % gedeckt)` : "", amount(c.depreciation)),
@@ -2426,11 +2815,8 @@
     if (row.error || !F.isNum(row.pIncl)) {
       body.push(h("p", { class: "est-error", text: row.error || "Kein Kundenpreis – bitte Eingaben prüfen." }));
     } else {
-      // Whole francs as shown; the rounding remainder goes to the margin so the sum is exact.
-      const ins = Math.round(row.insMonth);
-      const fee = Math.round(row.fee);
-      const vat = Math.round(row.vatShare);
-      const margin = P.round2(row.pIncl - row.dIncl - ins - fee - vat);
+      // Whole francs that add up to exactly pIncl − dIncl, each within CHF 1 of its exact value.
+      const [ins, fee, vat, margin] = splitChf([row.insMonth, row.fee, row.vatShare, row.netMargin], row.pIncl - row.dIncl);
       const pct = F.isNum(row.marginPct) ? `${F.decimal(row.marginPct)} %, Ziel ${F.decimal(row.targetPct)} %` : `Ziel ${F.decimal(row.targetPct)} %`;
       body.push(
         h("h3", { class: "est-bd-head", text: "Kundenpreis" }),
@@ -2447,27 +2833,37 @@
     if (infos.length) body.push(h("ul", { class: "est-infos" }, infos.map((w) => h("li", { text: w.text }))));
     $("#est-bd-body").replaceChildren(...body);
 
-    // The wish field shows the wish of this term; other terms show the proposal as placeholder.
+    // The wish field shows the wish made for this term and km; elsewhere the proposal is the
+    // placeholder and the hint names the wish. Text that cannot be read stays to be fixed.
     const input = document.getElementById(EST_INPUT.dealer);
     const wish = est.dealerRequest;
-    if (input && document.activeElement !== input) {
-      input.value = wish && wish.term === row.term ? String(wish.dIncl) : "";
-      input.classList.remove("is-invalid");
+    const wishHere = wish && wish.term === row.term && wish.km === est.kmPerMonth;
+    if (input && document.activeElement !== input && !estUnreadable.has("dealer")) {
+      input.value = wishHere ? F.number(wish.dIncl) : "";
     }
     if (input) input.placeholder = `Vorschlag ${F.number(row.dInclProposed)}`;
     const hint = $("#est-dealer-hint");
     if (hint) {
-      hint.textContent = wish && wish.term !== row.term && res.dealerAdjustPct !== 0
-        ? `Wunsch ${F.chf(wish.dIncl)} bei ${wish.term} Mte – gilt anteilig für alle Laufzeiten.`
-        : `Leer = Vorschlag. Ein Betrag für ${row.term} Mte passt alle Laufzeiten anteilig an.`;
+      const otherKm = wish && wish.km !== est.kmPerMonth;
+      hint.textContent = wish && !wishHere && res.dealerAdjustPct !== 0
+        ? `Wunsch ${F.chf(wish.dIncl)} bei ${mteText(wish.term)}${otherKm ? ` und ${F.number(wish.km)} km` : ""} – gilt anteilig für alle Laufzeiten${otherKm ? " und KM-Pakete" : ""}.`
+        : `Leer = Vorschlag. Ein Betrag für ${mteText(row.term)} passt alle Laufzeiten anteilig an.`;
     }
-    const ignored = res.warnings.find((w) => w.code === "dealerRequestIgnored");
-    $("#est-notes-dealer")?.replaceChildren(...(ignored ? [h("span", { class: "est-field-note", text: ignored.text })] : []));
-    if (input) {
-      input.classList.toggle("est-invalid", Boolean(ignored));
-      if (ignored || input.classList.contains("is-invalid")) input.setAttribute("aria-invalid", "true");
-      else input.removeAttribute("aria-invalid");
-    }
+    renderDealerNotes(res);
+  }
+
+  // Whole francs for amounts that add up to `total` (largest remainder): together exactly the total,
+  // each within CHF 1 of its exact value. Cents in the total (a wish with cents) go to the last one.
+  function splitChf(values, total) {
+    const whole = Math.round(total);
+    const cents = P.round2(total - whole);
+    const out = values.map((v) => Math.floor(v + 1e-9));
+    let rest = whole - out.reduce((sum, n) => sum + n, 0);
+    const order = values.map((v, i) => [v - out[i], i]).sort((a, b) => b[0] - a[0]).map(([, i]) => i);
+    for (let k = 0; rest > 0; k = (k + 1) % order.length, rest -= 1) out[order[k]] += 1;
+    for (let k = order.length - 1; rest < 0; k = (k + order.length - 1) % order.length, rest += 1) out[order[k]] -= 1;
+    out[out.length - 1] = P.round2(out[out.length - 1] + cents);
+    return out;
   }
 
   // ---- transfer into an offer
@@ -2507,6 +2903,10 @@
         h("span", { class: "field-label", id: "est-tr-label", text: "KM-Pakete in der Offerte" }),
         h("div", { class: "chips", role: "group", "aria-labelledby": "est-tr-label" }, chips)),
       h("p", { class: "field-hint", text: "Laufzeiten wie oben gewählt. Preise exkl. MwSt, pro KM-Paket neu gerechnet. Versicherung ist im Preis enthalten – kein Aufpreis." }),
+      // Estimated prices: for a new offer and for the open one (unticked, the open offer stays as it is).
+      checkboxWithId("est-tr-indicative", "Offerte als «indikativ» markieren", estTransferIndicative, (v) => {
+        estTransferIndicative = v;
+      }),
       h("div", { class: "est-transfer-actions" },
         isOffer ? button("Zur offenen Offerte hinzufügen", () => transferEstimate("open"), "btn-sm", "est-to-open") : null,
         button("Neue Offerte", () => transferEstimate("new"), "btn-primary btn-sm", "est-to-new")),
@@ -2516,21 +2916,24 @@
   }
 
   // The vehicle for the offer: one price per term and km package (CHF/month excl. VAT), insurance
-  // included in the price (no surcharge). The km chosen above uses the estimate shown (incl. an exact
-  // dealer wish); other packages are computed again with the same dealer factor.
+  // included in the price (no surcharge). Every km package is computed as the view shows it
+  // (estimateAt): the dealer wish exactly at its own km, its factor at all others – the same prices
+  // whichever km chip is selected right now.
   function offerVehicleFromEstimate() {
     const s = state.settings;
     const main = computeEstimate();
-    if (s.pricing.example || !main.ok) return null;
+    if (estBlocked(main)) return null;
     const terms = main.rows.map((r) => r.term);
     const kms = intSet(est.transferKms.length ? est.transferKms : [est.kmPerMonth], 1, 20000);
-    const factor = main.dealerFactor !== 1 ? main.dealerFactor : undefined;
-    const results = new Map(kms.map((km) => [km, km === est.kmPerMonth ? main
-      : P.estimate(est.vehicle, { kmPerMonth: km, terms, vatRate: s.defaults.vatRate, dealerFactor: factor }, s.pricing)]));
+    const factor = wishFactor();
+    const results = new Map(kms.map((km) => [km, km === est.kmPerMonth ? main : estimateAt(km, factor)]));
     const car = main.vehicle;
     const v = M.newVehicle(s, kms, terms);
     v.model = car.title.trim();
-    v.year = !car.isNew && /^\d{4}-/.test(car.firstReg) ? car.firstReg.slice(0, 4) : today().slice(0, 4);
+    // Model year: a new car is this year's; a used one has the year of its first registration – if
+    // that is known and not in the future. An estimated age gives no year.
+    const regOk = /^\d{4}-\d{2}$/.test(car.firstReg) && !main.warnings.some((w) => w.code === "firstRegFuture");
+    v.year = car.isNew ? today().slice(0, 4) : regOk ? car.firstReg.slice(0, 4) : "";
     v.fuel = OFFER_FUEL[car.fuel] || "";
     v.gearbox = OFFER_GEARBOX[est.vehicle.gearbox] || "";
     v.link = car.url;
@@ -2547,21 +2950,32 @@
 
   function transferEstimate(mode) {
     const v = offerVehicleFromEstimate();
-    if (!v) return;
+    if (!v) {
+      // Blocked meanwhile (e.g. a field just marked as unreadable): show why.
+      renderEstimateResult();
+      return;
+    }
     flushEstimateSave();
+    const indicative = estTransferIndicative;
     if (mode === "open" && state.doc?.type === "offer") {
+      let index = 0;
       update((d) => {
         // Replace the untouched starter vehicle instead of adding next to it.
         const first = d.offer.vehicles[0];
         if (d.offer.vehicles.length === 1 && !first.model.trim() && !M.offerOptions(d).length) d.offer.vehicles = [v];
         else d.offer.vehicles.push(v);
+        index = d.offer.vehicles.length - 1;
+        if (indicative) d.offer.indicative = true;
       }, { structural: true });
       hideEstimate({ restoreScroll: false });
       setView("edit");
+      // Keyboard and screen reader users continue at the car that was added.
       const sec = $("#sec-vehicles");
       if (sec) {
         sec.open = true;
-        [...sec.querySelectorAll(".card")].pop()?.scrollIntoView({ block: "nearest" });
+        const card = sec.querySelectorAll(".card")[index];
+        card?.querySelector("input, select, textarea")?.focus({ preventScroll: true });
+        card?.scrollIntoView({ block: "nearest" });
       }
       toast("Fahrzeug zur Offerte hinzugefügt – Preise prüfen.");
       return;
@@ -2569,7 +2983,7 @@
     const doc = M.newDocument("offer", state.settings, today());
     doc.ownerId = defaultOwner();
     doc.offer.vehicles = [v];
-    doc.offer.indicative = true;
+    doc.offer.indicative = indicative;
     addDoc(doc);
     hideEstimate({ restoreScroll: false });
     setView("edit");
@@ -2584,20 +2998,24 @@
     const head = [v.title.trim() || "Fahrzeug"];
     if (v.isNew) head.push("Neu");
     else if (v.firstReg) head.push(`EZ ${monthYearText(v.firstReg)}`);
-    if (v.km !== null) head.push(`${F.number(v.km)} km`);
+    // Only a real km value (an estimate from the age is no information for the dealer).
+    if (v.km > 0) head.push(`${F.number(v.km)} km`);
     const lines = [
       `${head.join(", ")}${v.url ? ` – ${v.url}` : ""}`,
       `Vorschlag Händlervergütung pro Monat bei ${F.number(res.kmPerMonth)} km/Monat:`,
     ];
     for (const row of res.rows) {
-      if (F.isNum(row.dIncl) && F.isNum(row.dExcl)) lines.push(`${row.term} Monate: CHF ${F.number(row.dIncl)} inkl. MwSt (${F.number(row.dExcl)} exkl.)`);
+      if (F.isNum(row.dIncl) && F.isNum(row.dExcl)) lines.push(`${monthsText(row.term)}: CHF ${F.number(row.dIncl)} inkl. MwSt (${F.number(row.dExcl)} exkl.)`);
     }
     return lines.join("\n");
   }
 
   async function copyDealerProposal() {
     const res = computeEstimate();
-    if (state.settings.pricing.example || !res.ok) return;
+    if (estBlocked(res)) {
+      renderEstimateResult();
+      return;
+    }
     const text = dealerProposalText(res);
     const box = $("#est-copy");
     try {
@@ -2653,7 +3071,7 @@
       /* private mode: the guide just keeps its first title */
     }
     showEstimate({ keepState: true });
-    const summary = foundSummary(taken);
+    const summary = foundSummary(taken, vehicle.isNew, false);
     estPaste = { ...noPasteStatus(), text: summary || "Keine Fahrzeugdaten gefunden – bitte Felder ausfüllen.", warn: !summary, notes: result.warnings.map((w) => w.text), link: vehicle.url };
     renderPasteStatus();
     toast("Inserat übernommen – kurz prüfen.");
@@ -2713,6 +3131,22 @@
 
     $("#estimate-button").addEventListener("click", () => (estimateOpen() ? hideEstimate() : showEstimate()));
     window.addEventListener("hashchange", handleHash);
+    // A press under way (see estRenderSoon). Released one tick later, after its click.
+    document.addEventListener("pointerdown", () => {
+      estPointerDown = true;
+    }, true);
+    for (const type of ["pointerup", "pointercancel"]) {
+      document.addEventListener(type, () => setTimeout(() => {
+        estPointerDown = false;
+      }, 0), true);
+    }
+    // A toast shown inside a dialog stays visible when the dialog closes.
+    for (const dialog of document.querySelectorAll("dialog")) {
+      dialog.addEventListener("close", () => {
+        const el = $("#toast");
+        if (dialog.contains(el)) document.body.append(el);
+      });
+    }
 
     $("#settings-button").addEventListener("click", () => openSettings());
     $("#settings-dialog").addEventListener("close", () => {
@@ -2776,6 +3210,18 @@
         const back = $("#est-back .est-back-text");
         if (back && state.doc) back.textContent = `← Zurück zu «${docTitle(state.doc)}»`;
         if (estTransferOpen) renderTransferPanel();
+      } else if (e.key === KEYS.estimate && estimateOpen()) {
+        // E.g. the bookmarklet opened a car in a new tab. Take it over, unless this tab has an edit
+        // that is not saved yet: that one stays on screen, but is not written over the other tab's
+        // data now (the next edit here would) – reopening the view shows the other one.
+        if (estSaveTimer) {
+          clearTimeout(estSaveTimer);
+          estSaveTimer = 0;
+          toast("In einem anderen Tab geändert – Ansicht neu öffnen, um es zu sehen.");
+          return;
+        }
+        est = loadEstimate();
+        renderEstimate({ keepScroll: true });
       }
     });
   }
