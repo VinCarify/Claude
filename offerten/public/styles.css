@@ -129,7 +129,7 @@ textarea {
 .skip-link {
   position: absolute;
   left: 12px;
-  top: -60px;
+  top: -100px;
   z-index: 50;
   padding: 10px 14px;
   border-radius: var(--r-sm);
@@ -549,6 +549,53 @@ textarea {
     left: 12px;
     right: 12px;
     width: auto;
+  }
+}
+
+/* Narrow phones (375px, 360px): five header items need a little less air, or the buttons cover the logo. */
+@media (max-width: 389px) {
+  .app-header {
+    padding: 0 10px;
+    gap: 6px;
+  }
+
+  .app-logo {
+    letter-spacing: 0.14em;
+  }
+
+  .app-actions {
+    gap: 5px;
+  }
+
+  .app-actions .btn:not(.btn-icon):not(.est-nav) {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+}
+
+@media (max-width: 349px) {
+  .app-header {
+    padding: 0 8px;
+  }
+
+  .app-logo {
+    font-size: 14px;
+    letter-spacing: 0.08em;
+  }
+
+  .app-actions {
+    gap: 4px;
+  }
+
+  .app-actions .btn:not(.btn-icon):not(.est-nav) {
+    padding-left: 9px;
+    padding-right: 9px;
+  }
+
+  .app-actions .btn-icon,
+  .app-actions .est-nav {
+    width: 36px;
+    min-height: 36px;
   }
 }
 
@@ -1214,6 +1261,649 @@ select.input {
   box-shadow: var(--shadow);
 }
 
+/* ------------------------------------------------------------------ Preisschätzung */
+
+/* Header button: icon + label, icon only on phones (see max-width 520px below). */
+.est-nav[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.estimate-view {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 20px 20px 80px;
+}
+
+.est-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 20px;
+  margin-bottom: 18px;
+}
+
+.est-head-text {
+  min-width: 0;
+}
+
+.est-title {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.est-lead {
+  margin-top: 2px;
+  font-size: 14.5px;
+  color: var(--ink-3);
+}
+
+.est-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.est-back {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.est-back-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.est-layout {
+  display: grid;
+  grid-template-columns: minmax(360px, 480px) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.est-inputs {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.est-card {
+  gap: 12px;
+  padding: 16px;
+  background: var(--surface);
+}
+
+.est-card .card-title {
+  font-size: 15px;
+}
+
+/* A note under one field must not stretch its neighbour. */
+.est-card .row {
+  align-items: start;
+}
+
+.est-label-row {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+}
+
+.est-req {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--accent-text);
+}
+
+.est-notes {
+  display: grid;
+  gap: 2px;
+}
+
+.est-notes:empty {
+  display: none;
+}
+
+.est-field-note {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--warn);
+}
+
+.input.est-invalid {
+  border-color: color-mix(in srgb, var(--warn) 70%, var(--line-strong));
+  background: var(--warn-soft);
+}
+
+.est-paste {
+  min-height: 76px;
+}
+
+.est-paste-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Status after a paste. Kept in the page when empty (live region), without taking space. */
+.est-paste-status {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 13px;
+}
+
+.est-paste-status:empty {
+  height: 0;
+  padding: 0;
+  margin-top: -12px;
+}
+
+.est-paste-status.est-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.est-paste-note {
+  font-weight: 600;
+}
+
+.est-paste-status .btn {
+  justify-self: start;
+  margin-left: -11px;
+  color: inherit;
+}
+
+.est-bookmarklet-box {
+  padding: 10px 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-sm);
+  font-size: 13.5px;
+}
+
+.est-bookmarklet-box > summary {
+  font-weight: 600;
+  color: var(--accent-text);
+  cursor: pointer;
+}
+
+.est-steps {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0 8px;
+  padding-left: 20px;
+}
+
+.est-knob {
+  display: block;
+  margin-top: 6px;
+}
+
+.est-bookmarklet {
+  cursor: grab;
+}
+
+.est-https-hint {
+  display: block;
+  margin-top: 4px;
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.est-fine {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.est-mobile-only {
+  display: none;
+}
+
+.est-km-other {
+  width: 104px;
+}
+
+/* A typed km value that is in use (no chip for it yet). */
+.est-km-other.est-active {
+  border-style: solid;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.est-open {
+  flex: none;
+}
+
+/* Result column: sticky next to the inputs, scrolls on its own when it is taller than the screen.
+   It ends 80px above the bottom (the view's bottom padding): at the end of the page it is then not
+   pushed up under the header. */
+.est-result {
+  position: sticky;
+  top: calc(var(--header-h) + 16px);
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  min-width: 0;
+  max-height: calc(100vh - var(--header-h) - 96px);
+  max-height: calc(100dvh - var(--header-h) - 96px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  scroll-margin-top: calc(var(--header-h) + 12px);
+}
+
+.est-result-title {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.est-res-main {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.est-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line));
+  border-radius: var(--r-md);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.est-banner p {
+  flex: 1 1 240px;
+}
+
+.est-readback {
+  font-size: 13.5px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.est-checklist {
+  margin-bottom: 0;
+}
+
+.est-error {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13.5px;
+}
+
+.est-adjust-row {
+  display: flex;
+}
+
+.est-adjust {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.est-table-wrap {
+  overflow-x: auto;
+}
+
+.est-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.est-table caption {
+  padding: 0 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-3);
+  text-align: left;
+}
+
+.est-table th,
+.est-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+
+.est-table thead th {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--ink-3);
+  vertical-align: bottom;
+}
+
+.est-table .est-group-row > * {
+  padding-bottom: 0;
+  border-bottom: 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent-text);
+}
+
+.est-table .est-num {
+  text-align: right;
+}
+
+.est-table td.est-num {
+  white-space: nowrap;
+}
+
+.est-table thead .est-col-price,
+.est-table td.est-col-price {
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.est-table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+
+.est-table tr.is-selected > * {
+  background: var(--accent-soft);
+}
+
+.est-term {
+  min-height: 30px;
+  padding: 4px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.est-term[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.est-na {
+  color: var(--ink-3);
+  cursor: help;
+}
+
+.est-ins {
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
+.est-breakdown {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.est-breakdown > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  font-weight: 700;
+  list-style: none;
+  cursor: pointer;
+}
+
+.est-breakdown > summary::-webkit-details-marker {
+  display: none;
+}
+
+.est-breakdown > summary::after {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-right: 2px solid var(--ink-3);
+  border-bottom: 2px solid var(--ink-3);
+  transform: rotate(45deg) translateY(-3px);
+  transition: transform 0.15s;
+}
+
+.est-breakdown[open] > summary::after {
+  transform: rotate(-135deg) translateY(-2px);
+}
+
+.est-bd-sub {
+  margin-left: auto;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-3);
+}
+
+.est-bd-body {
+  display: grid;
+  gap: 6px;
+  padding: 0 14px 12px;
+}
+
+.est-bd-context {
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.est-bd-head {
+  margin-top: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.est-bd-list {
+  display: grid;
+  margin: 0;
+}
+
+.est-bd-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  padding: 3px 0;
+  font-size: 13.5px;
+}
+
+.est-bd-row dt {
+  min-width: 0;
+}
+
+.est-bd-row dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.est-bd-detail {
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.est-bd-sum {
+  margin-top: 3px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line-strong);
+  font-weight: 700;
+}
+
+.est-bd-total {
+  font-weight: 700;
+}
+
+.est-infos {
+  display: grid;
+  gap: 2px;
+  margin-top: 4px;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.est-dealer {
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--line);
+}
+
+.est-dealer .input {
+  max-width: 240px;
+}
+
+.est-foot {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.est-actions,
+.est-transfer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.est-transfer {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  border-radius: var(--r-md);
+  background: var(--accent-soft);
+}
+
+.est-copy {
+  display: grid;
+  gap: 5px;
+}
+
+.est-copy-text {
+  font-size: 13px;
+}
+
+/* Settings tab "Preisschätzung" */
+.est-set-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.est-badge {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.est-set-date {
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+/* Labels of different length: inputs line up at the bottom. */
+.est-set-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  align-items: end;
+  gap: 10px;
+}
+
+/* The bookmarklet is dragged into the bookmarks bar: desktop only. */
+@media (max-width: 960px), (pointer: coarse) {
+  .est-bookmarklet-box {
+    display: none;
+  }
+}
+
+@media (max-width: 960px) {
+  .estimate-view {
+    padding: 16px 16px 60px;
+  }
+
+  .est-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .est-result {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .est-mobile-only {
+    display: inline;
+  }
+}
+
+@media (max-width: 520px) {
+  .est-nav {
+    width: 40px;
+    padding: 0;
+  }
+
+  .est-nav .btn-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+
+  .est-title {
+    font-size: 21px;
+  }
+
+  .est-bd-sub {
+    display: none;
+  }
+
+  .est-card,
+  .est-result {
+    padding: 14px;
+  }
+
+  .est-table th,
+  .est-table td {
+    padding: 7px 6px;
+  }
+}
+
 /* ------------------------------------------------------------------ print */
 
 @media print {
@@ -1229,6 +1919,7 @@ select.input {
   .preview-toolbar,
   .toast,
   .skip-link,
+  .estimate-view,
   dialog {
     display: none !important;
   }

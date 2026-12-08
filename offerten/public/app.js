@@ -9,6 +9,8 @@
   const M = globalThis.CarifyModel;
   const R = globalThis.CarifyRender;
   const D = globalThis.CarifyDefaults;
+  const P = globalThis.CarifyPricing;
+  const L = globalThis.CarifyListing;
   const h = R.h;
 
   const KEYS = {
@@ -16,6 +18,10 @@
     docs: "carify.offerten.docs",
     current: "carify.offerten.current",
     me: "carify.offerten.me",
+    // Preisschätzung: the normalised vehicle and the subscription options (never the pasted text)
+    estimate: "carify.offerten.estimate",
+    // "1" once a listing came in through the bookmarklet (plain string, not JSON)
+    bookmarklet: "carify.offerten.bookmarklet",
   };
 
   const TYPE_LABEL = { offer: "Offerte", contract: "Vertrag" };
@@ -173,6 +179,8 @@
   function openDoc(id) {
     const doc = state.docs.find((d) => d.id === id);
     if (!doc) return;
+    // Opening a document (drafts list, "＋ Neu", transfer) always shows the editor again.
+    if (estimateOpen()) hideEstimate({ restoreScroll: false });
     state.doc = doc;
     if (M.refreshDate(doc, today())) scheduleSave();
     store.set(KEYS.current, id);
@@ -244,7 +252,11 @@
 
   async function renderPreview() {
     if (!state.doc) return;
+    // While the Preisschätzung is shown the workspace is hidden and pages cannot be measured;
+    // hideEstimate() renders again.
+    if (estimateOpen()) return;
     await loadFonts();
+    if (estimateOpen()) return;
     const root = $("#doc-root");
     const stage = $("#preview-stage");
     const preview = $("#preview");
@@ -1026,6 +1038,10 @@
   }
 
   function importSettings(data) {
+    if (M.isPricingPackage(data)) {
+      importPricing(data);
+      return;
+    }
     if (M.isDesignPackage(data)) {
       importDesign(data);
       return;
@@ -1042,7 +1058,28 @@
     schedulePreview(0);
     updateBanner();
     if ($("#settings-dialog").open) renderSettings();
+    if (estimateOpen()) renderEstimate({ keepScroll: true });
     toast(`Einstellungen importiert${merged.label ? `: ${merged.label}` : ""}`);
+  }
+
+  // Calculation file of the Preisschätzung ("carify-preisschaetzung/1"): checked strictly, replaces
+  // settings.pricing only (no confirm – team, texts and catalog stay).
+  function importPricing(data) {
+    const result = M.mergePricing(state.settings, data, today());
+    if (!result.ok) {
+      toast(result.error);
+      return;
+    }
+    if (!store.set(KEYS.settings, result.settings)) return;
+    state.settings = result.settings;
+    if ($("#settings-dialog").open) renderSettings();
+    if (estimateOpen()) renderEstimate({ keepScroll: true });
+    toast(`Kalkulation «${result.settings.pricing.label}» übernommen (${result.count} Werte) ✓`);
+  }
+
+  function exportPricing() {
+    download(`carify-preisschaetzung-${today()}.json`, M.pricingPackage(state.settings));
+    toast(state.settings.pricing.example ? "Beispielwerte exportiert – nur als Vorlage, keine echten Zahlen." : "Kalkulation exportiert – nur intern teilen, nicht ins Repo.");
   }
 
   function exportSettings() {
@@ -1088,6 +1125,7 @@
     ["texts", "Texte"],
     ["design", "Design"],
     ["catalog", "Fahrzeugkatalog"],
+    ["pricing", "Preisschätzung"],
     ["data", "Daten & Import"],
   ];
   let settingsTab = "company";
@@ -1115,7 +1153,7 @@
     const scroll = body.scrollTop;
     const openState = new Map([...body.querySelectorAll("details.section[id]")].map((d) => [d.id, d.open]));
     fieldCounter = 1000;
-    const builders = { company: settingsCompany, team: settingsTeam, defaults: settingsDefaults, texts: settingsTexts, design: settingsDesign, catalog: settingsCatalog, data: settingsData };
+    const builders = { company: settingsCompany, team: settingsTeam, defaults: settingsDefaults, texts: settingsTexts, design: settingsDesign, catalog: settingsCatalog, pricing: settingsPricing, data: settingsData };
     body.replaceChildren(...builders[settingsTab]());
     // Keep the sections that were open (the structure of a tab is stable, so the index is an id).
     body.querySelectorAll("details.section").forEach((d, i) => {
@@ -1380,6 +1418,181 @@
     ];
   }
 
+  // ---- Preisschätzung: the calculation (margins, dealer costs, insurance, value curve)
+
+  const pathGet = (obj, path) => path.split(".").reduce((o, key) => (o == null ? undefined : o[key]), obj);
+
+  function pathSet(obj, path, value) {
+    const keys = path.split(".");
+    const last = keys.pop();
+    keys.reduce((o, key) => o[key], obj)[last] = value;
+  }
+
+  // One edit of the calculation. normalizeParams is tolerant and puts the public example value back
+  // for anything invalid, so an edit is only kept if it comes back unchanged (check). Otherwise the
+  // stored values stay and the field shows as invalid until it loses focus.
+  function editPricing(mutate, check) {
+    const draft = M.clone(state.settings.pricing);
+    mutate(draft);
+    const next = P.normalizeParams(draft);
+    if (!check(next)) return false;
+    set((s) => {
+      s.pricing = next;
+    });
+    return true;
+  }
+
+  // Number input for a calculation value: invalid input is marked and not stored; when the field
+  // loses focus it shows the stored value again (silently).
+  function pricingInput(value, onValue, read, attrs) {
+    const input = numberInput(value, (v) => {
+      const ok = v !== null && onValue(v);
+      input.classList.toggle("is-invalid", !ok);
+    }, attrs);
+    input.addEventListener("change", () => {
+      if (!input.classList.contains("is-invalid")) return;
+      const stored = read();
+      input.value = stored == null ? "" : String(stored);
+      input.classList.remove("is-invalid");
+    });
+    return input;
+  }
+
+  function pricingNumber(label, path, opts) {
+    const read = () => pathGet(state.settings.pricing, path);
+    const input = pricingInput(read(), (v) => editPricing((d) => pathSet(d, path, v), (n) => pathGet(n, path) === v), read, opts?.attrs);
+    return field(label, input, opts);
+  }
+
+  // "1, 3, 6, 12" → [1, 3, 6, 12]; null when an entry is not a number.
+  function numberList(raw) {
+    const items = raw.split(/[,;\s]+/).filter(Boolean).map((x) => F.parseNumber(x));
+    return items.length && items.every((n) => n !== null) ? items : null;
+  }
+
+  function pricingList(label, path, opts) {
+    const read = () => pathGet(state.settings.pricing, path).join(", ");
+    const input = textInput(read(), (raw) => {
+      const list = numberList(raw);
+      const wanted = JSON.stringify(list ? [...new Set(list)].sort((a, b) => a - b) : null);
+      const ok = !!list && editPricing((d) => pathSet(d, path, list), (n) => JSON.stringify(pathGet(n, path)) === wanted);
+      input.classList.toggle("is-invalid", !ok);
+      if (ok) opts?.onSaved?.();
+    }, opts?.attrs);
+    input.addEventListener("change", () => {
+      input.classList.remove("is-invalid");
+      input.value = read();
+    });
+    return field(label, input, opts);
+  }
+
+  function settingsPricing() {
+    const p = state.settings.pricing;
+    const statusLabel = h("strong", { text: `Aktiv: ${p.label}` });
+    let stateTag;
+    if (p.example) stateTag = h("span", { class: "est-badge", text: "Beispielwerte" });
+    else stateTag = h("span", { class: "est-set-date", text: p.importedAt ? `importiert am ${F.date(p.importedAt)}` : "von Hand als geprüft markiert" });
+
+    const labelInput = textInput(p.label, (raw) => {
+      const ok = raw.trim() !== "" && editPricing((d) => (d.label = raw), () => true);
+      labelInput.classList.toggle("is-invalid", !ok);
+      if (ok) statusLabel.textContent = `Aktiv: ${state.settings.pricing.label}`;
+    }, { maxlength: "80" });
+    labelInput.addEventListener("change", () => {
+      labelInput.classList.remove("is-invalid");
+      labelInput.value = state.settings.pricing.label;
+    });
+
+    const margins = p.margins.map((m) => {
+      const read = () => state.settings.pricing.margins.find((x) => x.term === m.term)?.pct;
+      const input = pricingInput(m.pct, (v) => editPricing((d) => {
+        const entry = d.margins.find((x) => x.term === m.term);
+        if (entry) entry.pct = v;
+      }, (n) => n.margins.some((x) => x.term === m.term && x.pct === v)), read);
+      return field(`${m.term} Mte · Mindestmarge %`, input);
+    });
+
+    const kmDefault = select("Standard-km", p.kmOptions.map((k) => [String(k), `${F.number(k)} km/Monat`]), String(p.defaultKm), (v) => {
+      editPricing((d) => (d.defaultKm = Number(v)), (n) => n.defaultKm === Number(v));
+    });
+    const kmSelect = kmDefault.querySelector("select");
+    // New km options can move the standard to the nearest option: refresh the choices only.
+    const refreshKmSelect = () => {
+      const now = state.settings.pricing;
+      kmSelect.replaceChildren(...now.kmOptions.map((k) => h("option", { value: String(k), text: `${F.number(k)} km/Monat`, selected: k === now.defaultKm })));
+    };
+
+    return [
+      h("p", { class: "lead", text: "Rechenwerte der Preisschätzung: Mindestmargen, Kosten des Händlers, Versicherung. Die echten Werte kommen als Datei (intern abgelegt) – nie öffentlich teilen." }),
+      h("div", { class: "est-set-status" }, statusLabel, stateTag),
+      h("div", { class: "image-actions" },
+        button("Kalkulation importieren", () => pickFile(importSettings), "btn-primary btn-sm"),
+        button("Kalkulation exportieren", exportPricing, "btn-sm")),
+      checkboxWithId("est-set-checked", "Werte sind geprüft (keine Beispielwerte)", !p.example, (v) => set((s) => {
+        s.pricing = P.normalizeParams({ ...s.pricing, example: !v });
+      }, { settings: true })),
+      field("Bezeichnung der Kalkulation", labelInput),
+      section("Mindestmarge je Laufzeit", [
+        h("div", { class: "est-set-grid" }, margins),
+        h("div", { class: "row" },
+          pricingNumber("Zuschlag günstige Autos: + %-Punkte", "cheapBonus.addPct"),
+          pricingNumber("… für Autos unter CHF", "cheapBonus.belowChf")),
+        segmented("Zuschlag gemessen am", [["price", "Preis im Inserat"], ["newPrice", "Neupreis"]], p.cheapBonus.basis, (v) => {
+          editPricing((d) => (d.cheapBonus.basis = v), (n) => n.cheapBonus.basis === v);
+        }),
+        pricingNumber("Zahlungsgebühren % vom Kundenpreis", "paymentFeePct"),
+      ]),
+      section("Kosten Händler", [
+        h("div", { class: "row" },
+          pricingNumber("Wertverlust-Abdeckung %", "depreciationCoveragePct", { hint: "100 = ganzer Wertverlust" }),
+          pricingNumber("Zins % p.a.", "interestPct", { hint: "auf den Ø Fahrzeugwert" })),
+        h("div", { class: "row" },
+          pricingNumber("Unterhalt CHF/Mt fix", "maintenance.monthly"),
+          pricingNumber("Unterhalt Rp/km", "maintenance.perKmRp", { hint: "in Rappen pro km: 0 oder 0.2–30" })),
+        h("div", { class: "row" },
+          pricingNumber("+ Rp/km je CHF 10'000 Neupreis", "maintenance.perKmRpPer10k", { hint: "in Rappen: 0 oder 0.05–5" }),
+          pricingNumber("Händler-Zuschlag %", "dealerMarkupPct", { hint: "auf alle Kosten, meist 0" })),
+        h("div", { class: "row" },
+          pricingNumber("Steuer & Vignette CHF/Jahr", "taxes.yearly"),
+          pricingNumber("+ CHF/Jahr je PS", "taxes.perPs")),
+        h("div", { class: "row" },
+          pricingNumber("Einlösung CHF (einmalig)", "oneTime.registration"),
+          pricingNumber("Übergabe & Aufbereitung CHF (einmalig)", "oneTime.handover")),
+      ]),
+      section("Versicherung", [
+        h("div", { class: "row" },
+          pricingNumber("Grundbetrag CHF/Jahr", "insurance.yearly"),
+          pricingNumber("% vom Neupreis pro Jahr", "insurance.pctOfNewPrice")),
+      ]),
+      section("Profi: Wertverlust-Kurve & Schätzungen", [
+        h("p", { class: "field-hint", text: "Log-Restwert nach Alter (Jahre) und km – aus Marktdaten kalibriert. Werte −3 bis 0 (Elektro-Basis −1 bis 1)." }),
+        h("div", { class: "est-set-grid" },
+          pricingNumber("Basis (base)", "depreciation.base"),
+          pricingNumber("1. Jahr (year1)", "depreciation.year1"),
+          pricingNumber("2. Jahr (year2)", "depreciation.year2"),
+          pricingNumber("je weiteres Jahr (later)", "depreciation.later"),
+          pricingNumber("km-Faktor (kmFactor)", "depreciation.kmFactor"),
+          pricingNumber("km-Skala (kmScale)", "depreciation.kmScale"),
+          pricingNumber("Elektro Basis (evBase)", "depreciation.evBase"),
+          pricingNumber("Elektro je Jahr (evPerYear)", "depreciation.evPerYear")),
+        h("p", { class: "field-hint", text: "Fehlt Alter oder km, rechnet die App mit «km pro Jahr typisch». Ohne Neupreis schätzt sie ihn aus dem Preis – höchstens bis zu diesen Grenzen." }),
+        h("div", { class: "est-set-grid" },
+          pricingNumber("km pro Jahr typisch", "kmPerYearTypical"),
+          pricingNumber("Neupreis: max. Alter (Jahre)", "newPriceEstimate.maxAge"),
+          pricingNumber("Neupreis: max. km", "newPriceEstimate.maxKm"),
+          pricingNumber("Neupreis: max. Faktor", "newPriceEstimate.maxFactor")),
+      ], { open: false }),
+      section("Laufzeiten & km", [
+        pricingList("Laufzeiten zur Auswahl (Monate, mit Komma)", "terms", { hint: "Ganze Zahlen 1–120." }),
+        pricingList("km-Optionen (km/Monat, mit Komma)", "kmOptions", { hint: "Ganze Zahlen 100–20'000.", onSaved: refreshKmSelect }),
+        kmDefault,
+        segmented("Rundung Kundenpreis", [[1, "1 CHF"], [5, "5 CHF"], [10, "10 CHF"]], p.roundTo, (v) => {
+          editPricing((d) => (d.roundTo = v), (n) => n.roundTo === v);
+        }, { hint: "Kundenpreis exkl. MwSt wird auf ein Vielfaches davon aufgerundet." }),
+      ]),
+    ];
+  }
+
   function settingsData() {
     return [
       h("p", { class: "lead", text: "Alles wird nur in diesem Browser gespeichert – es gibt keinen Server. Für Kolleg:innen die Einstellungen exportieren und intern (z. B. Google Drive) teilen. Nie öffentlich ablegen." }),
@@ -1408,6 +1621,1043 @@
           updateBanner();
         }, "btn-sm btn-danger")),
     ];
+  }
+
+  // ---------------------------------------------------------------------------
+  // Preisschätzung: listing in → dealer compensation (Händlervergütung) and customer price out
+  // ---------------------------------------------------------------------------
+  // A page of its own (#estimate-view), not a dialog. While it is shown the workspace is hidden.
+  // Its state lives in `est` (localStorage KEYS.estimate) and never in a document: only the transfer
+  // into an offer goes through update()/addDoc(). Inputs are uncontrolled: typing re-renders the
+  // result column, placeholders and field notes, never the inputs themselves.
+
+  const FUEL_OPTIONS = [["", "–"], ["petrol", "Benzin"], ["diesel", "Diesel"], ["hybrid", "Hybrid"], ["phev", "Plug-in-Hybrid"], ["electric", "Elektro"], ["gas", "Gas"], ["other", "Andere"]];
+  const GEARBOX_OPTIONS = [["", "–"], ["automatic", "Automatik"], ["manual", "Manuell"]];
+  // Fuel and gearbox as an offer writes them (free text there, see FUELS / GEARBOXES).
+  const OFFER_FUEL = { petrol: "Benzin", diesel: "Diesel", electric: "Elektro", hybrid: "Hybrid", phev: "Plug-in-Hybrid", gas: "Erdgas" };
+  const OFFER_GEARBOX = { automatic: "Automatik", manual: "Manuell" };
+  const EST_FIELDS = ["title", "isNew", "firstReg", "km", "ps", "fuel", "gearbox", "price", "priceVatExcl", "newPrice", "url"];
+  // Input ids per field: warnings name a field, the checklist focuses its input.
+  const EST_INPUT = { title: "est-f-title", firstReg: "est-f-firstreg", km: "est-f-km", ps: "est-f-ps", fuel: "est-f-fuel", gearbox: "est-f-gearbox", price: "est-f-price", newPrice: "est-f-newprice", url: "est-f-url", dealer: "est-f-dealer" };
+  const NOTE_FIELDS = ["firstReg", "km", "ps", "fuel", "price", "newPrice"];
+  const FOUND_ORDER = [["title", "Bezeichnung"], ["price", "Preis"], ["firstReg", "Erstzulassung"], ["km", "km"], ["ps", "PS"], ["fuel", "Treibstoff"], ["gearbox", "Getriebe"], ["newPrice", "Neupreis"]];
+  const EST_FOOT = "Richtwert: deckt Wertverlust, Zins, Unterhalt, Steuern und Einlösung des Händlers – kostendeckend, liegt bei jungen Autos oft über heutigen Abos. Kundenpreise erreichen genau die Mindestmarge – nicht tiefer offerieren. Händlervergütung vor dem Versand mit dem Händler klären.";
+  const MINUS = "−";
+
+  let est = null; // { v, vehicle, kmPerMonth, terms, selectedTerm, dealerRequest, transferKms }
+  let lastEstimate = null; // last CarifyPricing.estimate result shown
+  let estSaveTimer = 0;
+  let estRenderTimer = 0;
+  let estLiveTimer = 0;
+  let estScrollY = 0; // window scroll of the document view, restored on the way back
+  let estTransferOpen = false;
+  const noPasteStatus = () => ({ text: "", warn: false, notes: [], link: "" });
+  let estPaste = noPasteStatus(); // status under the paste box (this visit only)
+
+  const isInt = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
+  const intSet = (list, min, max) => [...new Set((Array.isArray(list) ? list : []).map(Number).filter((n) => isInt(n, min, max)))].sort((a, b) => a - b);
+  const emptyEstVehicle = () => ({ title: "", isNew: false, firstReg: "", km: null, ps: null, fuel: "", gearbox: "", price: null, priceVatExcl: false, newPrice: null, url: "" });
+  // "2021-07" → "07.2021"
+  const monthYearText = (ym) => (/^\d{4}-\d{2}$/.test(ym || "") ? `${ym.slice(5, 7)}.${ym.slice(0, 4)}` : "");
+  const signed = (n, text) => (n > 0 ? `+${text}` : n < 0 ? `${MINUS}${text}` : text);
+  const round1 = (n) => Math.round(n * 10) / 10;
+
+  function estimateOpen() {
+    return !$("#estimate-view").hidden;
+  }
+
+  function defaultTerms() {
+    const terms = intSet(state.settings.defaults.terms, 1, 120);
+    return terms.length ? terms : [12];
+  }
+
+  // 12 months if offered, else the middle term.
+  function middleTerm(terms) {
+    return terms.includes(12) ? 12 : terms[Math.floor((terms.length - 1) / 2)];
+  }
+
+  // The stored state is untrusted (older versions, other tabs, hand edits): every field is checked.
+  function loadEstimate() {
+    const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+    const raw = store.get(KEYS.estimate, null);
+    const src = isObj(raw) ? raw : {};
+    const rv = isObj(src.vehicle) ? src.vehicle : {};
+    const inRange = (v, min, max) => (F.isNum(v) && v >= min && v <= max ? v : null);
+    const positive = (v, max) => (F.isNum(v) && v > 0 && v <= max ? v : null);
+    const vehicle = {
+      title: typeof rv.title === "string" ? rv.title.slice(0, 200) : "",
+      isNew: rv.isNew === true,
+      firstReg: typeof rv.firstReg === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(rv.firstReg) ? rv.firstReg : "",
+      km: inRange(rv.km, 0, 1e7),
+      ps: positive(rv.ps, 10000),
+      fuel: FUEL_OPTIONS.some(([v]) => v && v === rv.fuel) ? rv.fuel : "",
+      gearbox: GEARBOX_OPTIONS.some(([v]) => v && v === rv.gearbox) ? rv.gearbox : "",
+      price: positive(rv.price, 1e9),
+      priceVatExcl: rv.priceVatExcl === true,
+      newPrice: positive(rv.newPrice, 1e9),
+      url: L.safeUrl(rv.url),
+    };
+    const kmPerMonth = isInt(src.kmPerMonth, 1, 20000) ? src.kmPerMonth : state.settings.pricing.defaultKm;
+    const stored = intSet(src.terms, 1, 120);
+    const terms = stored.length ? stored : defaultTerms();
+    const selectedTerm = terms.includes(src.selectedTerm) ? src.selectedTerm : middleTerm(terms);
+    const dr = src.dealerRequest;
+    const dealerRequest = isObj(dr) && terms.includes(dr.term) && F.isNum(dr.dIncl) ? { term: dr.term, dIncl: dr.dIncl } : null;
+    const kms = intSet(src.transferKms, 1, 20000);
+    return { v: 1, vehicle, kmPerMonth, terms, selectedTerm, dealerRequest, transferKms: kms.length ? kms : [kmPerMonth] };
+  }
+
+  function scheduleEstimateSave() {
+    clearTimeout(estSaveTimer);
+    estSaveTimer = setTimeout(flushEstimateSave, 300);
+  }
+
+  function flushEstimateSave() {
+    if (!estSaveTimer) return;
+    saveEstimateNow();
+  }
+
+  function saveEstimateNow() {
+    clearTimeout(estSaveTimer);
+    estSaveTimer = 0;
+    store.set(KEYS.estimate, est);
+  }
+
+  function bookmarkletReady() {
+    try {
+      return localStorage.getItem(KEYS.bookmarklet) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function computeEstimate() {
+    const s = state.settings;
+    return P.estimate(est.vehicle, { kmPerMonth: est.kmPerMonth, terms: est.terms, vatRate: s.defaults.vatRate, dealerRequest: est.dealerRequest }, s.pricing);
+  }
+
+  // Something changed: save soon, show the new result (typing waits for a short pause).
+  function estChanged(now) {
+    scheduleEstimateSave();
+    if (now) renderEstimateResult();
+    else {
+      clearTimeout(estRenderTimer);
+      estRenderTimer = setTimeout(renderEstimateResult, 250);
+    }
+  }
+
+  function openListing(url) {
+    const safe = L.safeUrl(url);
+    if (safe) window.open(safe, "_blank", "noopener");
+  }
+
+  // ---- show / hide
+
+  // opts.keepState: `est` was just set (hash import); otherwise the stored state is read, so a
+  // Preisschätzung that was never touched follows the current settings (terms, km).
+  function showEstimate(opts) {
+    if (!estimateOpen()) {
+      if (!opts?.keepState || !est) est = loadEstimate();
+      flushSave();
+      estScrollY = window.scrollY;
+      $("#workspace").hidden = true;
+      $(".view-tabs").hidden = true;
+      $("#estimate-view").hidden = false;
+      document.body.dataset.mode = "estimate";
+      $("#estimate-button").setAttribute("aria-pressed", "true");
+    }
+    renderEstimate();
+    window.scrollTo(0, 0);
+    $("#est-title")?.focus({ preventScroll: true });
+  }
+
+  function hideEstimate(opts) {
+    if (!estimateOpen()) return;
+    flushEstimateSave();
+    clearTimeout(estRenderTimer);
+    clearTimeout(estLiveTimer);
+    const view = $("#estimate-view");
+    // Empty, not just hidden: no hidden labels or inputs stay in the page.
+    view.replaceChildren();
+    view.hidden = true;
+    $("#workspace").hidden = false;
+    $(".view-tabs").hidden = false;
+    delete document.body.dataset.mode;
+    $("#estimate-button").setAttribute("aria-pressed", "false");
+    estTransferOpen = false;
+    estPaste = noPasteStatus();
+    window.scrollTo(0, opts?.restoreScroll === false ? 0 : estScrollY);
+    // The preview was hidden: paginate and scale it again.
+    schedulePreview(0);
+  }
+
+  function renderEstimate(opts) {
+    const view = $("#estimate-view");
+    const scroll = window.scrollY;
+    // A rebuild (settings changed, calculation imported) keeps the focus and text not yet taken over.
+    const active = document.activeElement;
+    const focusId = active && view.contains(active) && active.id ? active.id : "";
+    const pending = $("#est-paste")?.value || "";
+    fieldCounter = 5000;
+    view.replaceChildren(
+      estHead(),
+      h("div", { class: "est-layout" },
+        h("div", { class: "est-inputs" }, estListingCard(), estVehicleCard(), estAboCard()),
+        estResultColumn()));
+    if (pending) $("#est-paste").value = pending;
+    renderPasteStatus();
+    renderEstimateResult();
+    renderTransferPanel();
+    if (opts?.keepScroll) window.scrollTo(0, scroll);
+    if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
+  }
+
+  function estHead() {
+    const back = h("button", { type: "button", class: "btn btn-sm est-back", id: "est-back", title: "Zurück zum Dokument" },
+      h("span", { class: "est-back-text", text: `← Zurück zu «${docTitle(state.doc)}»` }));
+    back.addEventListener("click", () => {
+      hideEstimate();
+      $("#estimate-button").focus();
+    });
+    return h("div", { class: "est-head" },
+      h("div", { class: "est-head-text" },
+        h("h1", { class: "est-title", id: "est-title", tabindex: "-1", text: "Preisschätzung" }),
+        h("p", { class: "est-lead", text: "Inserat rein – Händlervergütung und Kundenpreis raus." })),
+      h("div", { class: "est-head-actions" }, back, button("Leeren", clearEstimate, "btn-ghost btn-sm", "est-clear")));
+  }
+
+  function clearEstimate() {
+    const v = est.vehicle;
+    const filled = EST_FIELDS.some((f) => v[f] !== "" && v[f] !== null && v[f] !== false) || est.dealerRequest || $("#est-paste")?.value.trim();
+    if (filled && !confirm("Fahrzeug und Eingaben leeren?")) return;
+    est.vehicle = emptyEstVehicle();
+    est.dealerRequest = null;
+    estPaste = noPasteStatus();
+    estTransferOpen = false;
+    const area = $("#est-paste");
+    if (area) area.value = "";
+    saveEstimateNow();
+    renderEstimate({ keepScroll: true });
+    $("#est-paste")?.focus();
+  }
+
+  // ---- form helpers (own ids, no data-field: refreshChecklist searches the whole page)
+
+  function estTextInput(id, value, onInput, attrs) {
+    const input = h("input", { class: "input", type: "text", id, value: value ?? "", autocomplete: "off", ...attrs });
+    input.addEventListener("input", () => onInput(input.value, input));
+    // Enter: no need to wait for the typing pause. (Not on blur: a re-render while the mouse is
+    // pressed on another control could move it away under the pointer.)
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && estRenderTimer) renderEstimateResult();
+    });
+    return input;
+  }
+
+  function estSelect(id, options, value, onChange) {
+    const sel = h("select", { class: "input", id }, options.map(([v, l]) => h("option", { value: v, text: l, selected: v === value })));
+    sel.addEventListener("change", () => onChange(sel.value));
+    return sel;
+  }
+
+  // label + control + hint + notes (filled from the estimate's warnings for that field)
+  function estField(label, control, noteKey, opts) {
+    const inputId = opts?.inputId || control.id;
+    // Look inside the new control only: while a card is rebuilt the old one is still in the page.
+    const input = control.id === inputId ? control : control.querySelector(`#${CSS.escape(inputId)}`) || control;
+    const hintId = opts?.hint ? `${inputId}-hint` : null;
+    const describedBy = [hintId, noteKey ? `est-notes-${noteKey}` : null].filter(Boolean).join(" ");
+    if (describedBy) input.setAttribute("aria-describedby", describedBy);
+    const labelEl = h("label", { class: "field-label", for: inputId, text: label });
+    // The required mark sits next to the label, not in it: the label text stays exactly the field name.
+    const head = opts?.required ? h("div", { class: "est-label-row" }, labelEl, h("span", { class: "est-req", "aria-hidden": "true", text: "*" })) : labelEl;
+    return h("div", { class: "field", id: noteKey ? `est-wrap-${noteKey}` : null },
+      head,
+      control,
+      opts?.extra || null,
+      opts?.hint ? h("span", { class: "field-hint", id: hintId, text: opts.hint }) : null,
+      noteKey ? h("div", { class: "est-notes", id: `est-notes-${noteKey}` }) : null);
+  }
+
+  // Red mark for unreadable input; aria-invalid also covers a "Bitte prüfen" warning (est-invalid).
+  function markUnreadable(input, bad) {
+    input.classList.toggle("is-invalid", bad);
+    if (bad || input.classList.contains("est-invalid")) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+  }
+
+  // A number field that keeps the last valid value: unreadable input is marked and not stored.
+  function estNumberField(id, value, parse, onValue, attrs) {
+    return estTextInput(id, value, (raw, input) => {
+      const t = raw.trim();
+      const n = t ? parse(t) : null;
+      const bad = t !== "" && n === null;
+      markUnreadable(input, bad);
+      if (!bad) onValue(n);
+    }, attrs);
+  }
+
+  // A field that only reads complete input (date, link): no mark while typing, checked on leaving.
+  function estLaterField(id, value, parse, onValue, attrs) {
+    const input = estTextInput(id, value, (raw) => {
+      const t = raw.trim();
+      const v = t ? parse(t) : "";
+      if (!t || v) {
+        markUnreadable(input, false);
+        onValue(v || "");
+      }
+    }, attrs);
+    input.addEventListener("change", () => {
+      const t = input.value.trim();
+      markUnreadable(input, t !== "" && !parse(t));
+    });
+    return input;
+  }
+
+  // ---- card 1: the listing
+
+  function estListingCard() {
+    const area = h("textarea", { class: "input est-paste", id: "est-paste", rows: "3", placeholder: "Link oder ganzen Text vom Inserat hier einfügen", spellcheck: "false", "aria-describedby": "est-paste-hint est-paste-status" });
+    // The pasted text is only in the field after the event: read it in the next tick.
+    area.addEventListener("paste", () => setTimeout(() => takeListing(area.value), 0));
+    return h("section", { class: "card est-card", "aria-labelledby": "est-c1" },
+      h("div", { class: "card-head" }, h("h2", { class: "card-title", id: "est-c1", text: "1 · Inserat" })),
+      h("div", { class: "field" },
+        h("label", { class: "field-label", for: "est-paste", text: "Inserat einfügen" }),
+        area,
+        h("span", { class: "field-hint", id: "est-paste-hint" },
+          "Auf dem Inserat Ctrl+A, Ctrl+C – hier Ctrl+V (Mac: ⌘).",
+          h("span", { class: "est-mobile-only", text: " Am Handy: Link einfügen und Felder ausfüllen." }))),
+      h("div", { class: "est-paste-row" }, button("Übernehmen", () => takeListing(area.value), "btn-sm", "est-take")),
+      h("div", { class: "est-paste-status", id: "est-paste-status", role: "status" }),
+      estBookmarkletBox());
+  }
+
+  function estBookmarkletBox() {
+    const href = L.bookmarklet(location.origin + location.pathname);
+    let knob;
+    if (href) {
+      knob = h("a", { class: "btn btn-primary est-bookmarklet", href, draggable: "true", title: "In die Lesezeichenleiste ziehen" }, "CARIFY Preis");
+      // A javascript: link must never run here (CSP): it is only there to be dragged.
+      knob.addEventListener("click", (e) => {
+        e.preventDefault();
+        toast("Nicht anklicken – in die Lesezeichenleiste ziehen.");
+      });
+    } else {
+      knob = h("span", { class: "est-https-hint", text: "Der Knopf funktioniert nur mit der Online-Version der App (https)." });
+    }
+    return h("details", { class: "est-bookmarklet-box" },
+      h("summary", { text: bookmarkletReady() ? "✓ Lesezeichen-Knopf eingerichtet · Anleitung" : "Schneller: Lesezeichen-Knopf (einmal einrichten)" }),
+      h("ol", { class: "est-steps" },
+        h("li", { text: "Lesezeichenleiste einblenden (Edge/Safari: Favoritenleiste): Ctrl+Shift+B (Mac: ⌘+Shift+B)." }),
+        h("li", {}, h("span", { text: "Diesen Knopf mit der Maus in die Leiste ziehen:" }), h("span", { class: "est-knob" }, knob)),
+        h("li", { text: "Auf einem Inserat von AutoScout24 oder Autolina auf «CARIFY Preis» klicken – die Schätzung öffnet sich in einem neuen Tab, schon ausgefüllt." })),
+      h("p", { class: "est-fine", text: "Safari: Darstellung → Favoritenleiste einblenden, dann ziehen. Handy & Tablet: geht dort nicht – Text kopieren oder Felder ausfüllen." }));
+  }
+
+  // "✓ Gefunden: Preis, Erstzulassung … · fehlt: Neupreis"
+  function foundSummary(taken) {
+    const names = FOUND_ORDER.filter(([f]) => taken.includes(f)).map(([, label]) => label);
+    if (!names.length) return "";
+    const v = est.vehicle;
+    const needed = v.isNew ? ["price", "ps", "newPrice"] : ["price", "firstReg", "km", "ps", "newPrice"];
+    const missing = FOUND_ORDER.filter(([f]) => needed.includes(f) && (v[f] === null || v[f] === "")).map(([, label]) => label);
+    return `✓ Gefunden: ${names.join(", ")}${missing.length ? ` · fehlt: ${missing.join(", ")}` : ""}`;
+  }
+
+  // Pasted or typed: a single link (stored, hints for the name) or the listing text (parsed; only
+  // the fields found replace the vehicle's values). The raw text is never stored.
+  function takeListing(raw) {
+    const value = String(raw ?? "").trim();
+    const area = $("#est-paste");
+    if (!value) {
+      estPaste = { ...noPasteStatus(), text: "Zuerst den Link oder den ganzen Text vom Inserat einfügen.", warn: true };
+      renderPasteStatus();
+      return;
+    }
+    if (/^https?:\/\/\S+$/i.test(value)) {
+      const url = /^https:/i.test(value) ? L.safeUrl(value) : "";
+      if (!url) {
+        estPaste = { ...noPasteStatus(), text: /^https:/i.test(value) ? "Link nicht lesbar – bitte direkt aus der Adresszeile kopieren." : "Bitte einen https-Link einfügen.", warn: true };
+        renderPasteStatus();
+        return;
+      }
+      est.vehicle.url = url;
+      const hint = L.hintsFromUrl(url);
+      if (!est.vehicle.title.trim() && hint.make) est.vehicle.title = [hint.make, hint.model].filter(Boolean).join(" ");
+      estPaste = { ...noPasteStatus(), text: "✓ Link gespeichert. AutoScout24 und Autolina sperren automatische Abrufe – darum holst du die Daten direkt im Browser: per Kopieren & Einfügen oder mit dem Lesezeichen-Knopf.", link: url };
+    } else {
+      const result = L.parseText(value, est.vehicle.url);
+      const taken = result.found.filter((f) => EST_FIELDS.includes(f));
+      for (const f of taken) est.vehicle[f] = result.vehicle[f];
+      // A new listing: an earlier dealer wish belongs to another car.
+      if (taken.length) est.dealerRequest = null;
+      const summary = foundSummary(taken);
+      estPaste = { ...noPasteStatus(), text: summary || "Keine Fahrzeugdaten gefunden – bitte Felder ausfüllen.", warn: !summary, notes: result.warnings.map((w) => w.text) };
+    }
+    if (area) area.value = "";
+    saveEstimateNow();
+    rebuildVehicleCard();
+    renderEstimateResult();
+    renderPasteStatus();
+  }
+
+  function renderPasteStatus() {
+    const box = $("#est-paste-status");
+    if (!box) return;
+    box.classList.toggle("est-warn", estPaste.warn);
+    let open = null;
+    if (estPaste.link) {
+      open = button("Inserat öffnen ↗", () => openListing(estPaste.link), "btn-sm btn-ghost est-open-listing");
+    }
+    // The status region stays in the page (also when empty), so screen readers announce changes.
+    const items = [estPaste.text ? h("p", { text: estPaste.text }) : null, ...estPaste.notes.map((t) => h("p", { class: "est-paste-note", text: t })), open];
+    box.replaceChildren(...items.filter(Boolean));
+  }
+
+  // ---- card 2: the vehicle
+
+  function rebuildVehicleCard() {
+    const card = $("#est-vehicle-card");
+    if (card) card.replaceWith(estVehicleCard());
+  }
+
+  function estVehicleCard() {
+    const v = est.vehicle;
+    const put = (key, value, now) => {
+      est.vehicle[key] = value;
+      estChanged(now);
+    };
+    const title = estTextInput(EST_INPUT.title, v.title, (raw) => put("title", raw.slice(0, 200)), { maxlength: "200", placeholder: "z. B. Marke Typ 2.0 Ausstattung" });
+    const condition = h("div", { class: "segmented", role: "radiogroup", "aria-label": "Zustand" },
+      [["used", "Occasion"], ["new", "Neu"]].map(([value, label]) => {
+        const input = h("input", { type: "radio", name: "est-condition", id: `est-condition-${value}`, value, checked: (value === "new") === v.isNew });
+        input.addEventListener("change", () => input.checked && put("isNew", value === "new", true));
+        return h("label", {}, input, h("span", { text: label }));
+      }));
+    const firstReg = estLaterField(EST_INPUT.firstReg, monthYearText(v.firstReg), L.parseMonthYear, (value) => put("firstReg", value), { placeholder: "MM.JJJJ" });
+    const km = estNumberField(EST_INPUT.km, v.km === null ? "" : F.number(v.km), L.parseKm, (n) => put("km", n), { inputmode: "numeric", placeholder: "z. B. 41'200" });
+    const ps = estNumberField(EST_INPUT.ps, v.ps === null ? "" : String(v.ps), (t) => {
+      const n = L.parsePower(t);
+      return n > 0 ? n : null;
+    }, (n) => put("ps", n), { placeholder: "z. B. 190 oder 140 kW" });
+    const fuel = estSelect(EST_INPUT.fuel, FUEL_OPTIONS, v.fuel, (value) => put("fuel", value, true));
+    const gearbox = estSelect(EST_INPUT.gearbox, GEARBOX_OPTIONS, v.gearbox, (value) => put("gearbox", value, true));
+    const chf = (t) => {
+      const n = L.parseChf(t);
+      return n > 0 ? n : null;
+    };
+    const price = estNumberField(EST_INPUT.price, v.price === null ? "" : F.number(v.price), chf, (n) => put("price", n), { inputmode: "decimal", placeholder: "z. B. 34'900", "aria-required": "true" });
+    const vatExcl = checkboxWithId("est-f-vatexcl", "Preis ist exkl. MwSt", v.priceVatExcl, (checked) => put("priceVatExcl", checked, true));
+    const newPrice = estNumberField(EST_INPUT.newPrice, v.newPrice === null ? "" : F.number(v.newPrice), chf, (n) => put("newPrice", n), { inputmode: "decimal" });
+    const url = estLaterField(EST_INPUT.url, v.url, L.safeUrl, (value) => {
+      est.vehicle.url = value;
+      scheduleEstimateSave();
+      $("#est-open-link").disabled = !value;
+    }, { type: "url", inputmode: "url", placeholder: "https://…" });
+    const open = h("button", { type: "button", class: "btn btn-sm btn-icon est-open", id: "est-open-link", "aria-label": "Inserat öffnen", title: "Inserat öffnen", text: "↗", disabled: !v.url });
+    open.addEventListener("click", () => openListing(est.vehicle.url));
+
+    return h("section", { class: "card est-card", id: "est-vehicle-card", "aria-labelledby": "est-c2" },
+      h("div", { class: "card-head" }, h("h2", { class: "card-title", id: "est-c2", text: "2 · Fahrzeug" })),
+      estField("Bezeichnung", title, null, { hint: "So erscheint das Auto in der Offerte." }),
+      h("div", { class: "row" },
+        h("div", { class: "field" }, h("span", { class: "field-label", text: "Zustand" }), condition),
+        estField("Erstzulassung", firstReg, "firstReg")),
+      h("div", { class: "row" },
+        estField("Kilometerstand", km, "km"),
+        estField("Leistung (PS)", ps, "ps")),
+      h("div", { class: "row" },
+        estField("Treibstoff", fuel, "fuel"),
+        estField("Getriebe", gearbox, null)),
+      estField("Preis im Inserat (CHF, inkl. MwSt)", price, "price", { required: true, extra: vatExcl }),
+      estField("Neupreis / Katalogpreis (CHF)", newPrice, "newPrice", { hint: "Echten Neupreis eintragen – macht Versicherung und Unterhalt genauer." }),
+      estField("Link zum Inserat", h("div", { class: "inline-row" }, url, open), null, { inputId: EST_INPUT.url }));
+  }
+
+  // Warnings of the estimate at their fields: fix → marked input + note, info → hint.
+  function renderFieldNotes(res) {
+    const result = res || lastEstimate;
+    if (!result) return;
+    const hasPrice = result.vehicle.price !== null;
+    for (const key of NOTE_FIELDS) {
+      const box = document.getElementById(`est-notes-${key}`);
+      const input = document.getElementById(EST_INPUT[key]);
+      if (!box || !input) continue;
+      const notes = hasPrice ? result.warnings.filter((w) => w.field === key) : [];
+      const fix = notes.some((w) => w.level === "fix");
+      const items = notes.map((w) => h("span", { class: w.level === "fix" ? "est-field-note" : "field-hint", text: w.text }));
+      // "140 kW" → show what was read.
+      if (key === "ps" && /kw/i.test(input.value) && est.vehicle.ps) items.unshift(h("span", { class: "field-hint", text: `= ${F.number(est.vehicle.ps)} PS` }));
+      box.replaceChildren(...items);
+      input.classList.toggle("est-invalid", fix);
+      if (fix || input.classList.contains("is-invalid")) input.setAttribute("aria-invalid", "true");
+      else input.removeAttribute("aria-invalid");
+    }
+    // New car: the first registration only counts when it is old (then it has a warning).
+    const reg = document.getElementById("est-wrap-firstReg");
+    if (reg) reg.hidden = est.vehicle.isNew && !(hasPrice && result.warnings.some((w) => w.field === "firstReg" && w.level === "fix"));
+    const newPrice = document.getElementById(EST_INPUT.newPrice);
+    if (newPrice) newPrice.placeholder = result.newPriceEstimated && F.isNum(result.newPriceUsed) ? `≈ ${F.number(result.newPriceUsed)} (geschätzt)` : "z. B. 52'300";
+  }
+
+  // ---- card 3: subscription options
+  // Chips change in place (aria-pressed), the card is never rebuilt while it is used. A value typed
+  // in "Andere km" stays in that field (highlighted); it becomes a chip the next time the page is built.
+
+  // fromChip: a chip was clicked (immediate result); else typed in "Andere km" (after a pause).
+  function setKm(km, fromChip) {
+    if (est.kmPerMonth !== km) {
+      est.kmPerMonth = km;
+      // The transfer starts with the km chosen here.
+      est.transferKms = [km];
+      estChanged(fromChip);
+      if (estTransferOpen) renderTransferPanel();
+    }
+    let chipShown = false;
+    for (const chip of document.querySelectorAll("#est-abo-card [data-km]")) {
+      const on = Number(chip.dataset.km) === km;
+      chip.setAttribute("aria-pressed", String(on));
+      chipShown ||= on;
+    }
+    const other = $("#est-km-other");
+    if (!other) return;
+    if (fromChip) {
+      other.value = "";
+      other.classList.remove("is-invalid");
+    }
+    other.classList.toggle("est-active", !fromChip && !chipShown);
+  }
+
+  function toggleTerm(term) {
+    const on = est.terms.includes(term);
+    if (on && est.terms.length === 1) {
+      toast("Mindestens eine Laufzeit wählen.");
+      return;
+    }
+    est.terms = on ? est.terms.filter((t) => t !== term) : [...est.terms, term].sort((a, b) => a - b);
+    if (!est.terms.includes(est.selectedTerm)) est.selectedTerm = middleTerm(est.terms);
+    // A wish for a term that is no longer shown would be ignored silently.
+    if (est.dealerRequest && !est.terms.includes(est.dealerRequest.term)) est.dealerRequest = null;
+    $(`#est-term-${term}`)?.setAttribute("aria-pressed", String(!on));
+    estChanged(true);
+  }
+
+  function estAboCard() {
+    const s = state.settings;
+    const kmOptions = intSet([...(s.defaults.kmPackages || []), s.pricing.defaultKm, est.kmPerMonth], 1, 20000);
+    const termOptions = intSet([...s.pricing.terms, ...(s.defaults.terms || []), ...est.terms], 1, 120);
+    const chip = (id, label, pressed, onClick, data) => {
+      const btn = h("button", { type: "button", class: "chip", id, "aria-pressed": pressed ? "true" : "false", text: label, dataset: data });
+      btn.addEventListener("click", onClick);
+      return btn;
+    };
+    const valid = (n) => n !== null && n >= 100 && n <= 20000;
+    let kmBefore = est.kmPerMonth;
+    const other = numberInput(null, (n) => {
+      if (valid(n)) setKm(Math.round(n), false);
+      // Field emptied again: back to the km chosen before typing.
+      else if (n === null) setKm(kmBefore, false);
+    }, { class: "chip-add est-km-other", id: "est-km-other", placeholder: "Andere km", "aria-label": "Andere km", inputmode: "numeric" });
+    other.addEventListener("focus", () => {
+      if (!other.value.trim()) kmBefore = est.kmPerMonth;
+    });
+    other.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && estRenderTimer) renderEstimateResult();
+    });
+    other.addEventListener("change", () => {
+      const raw = other.value.trim();
+      other.classList.toggle("is-invalid", raw !== "" && !valid(F.parseNumber(raw)));
+    });
+    return h("section", { class: "card est-card", id: "est-abo-card", "aria-labelledby": "est-c3" },
+      h("div", { class: "card-head" }, h("h2", { class: "card-title", id: "est-c3", text: "3 · Abo" })),
+      h("div", { class: "field" },
+        h("span", { class: "field-label", id: "est-km-label", text: "km pro Monat" }),
+        h("div", { class: "chips", role: "group", "aria-labelledby": "est-km-label" },
+          kmOptions.map((km) => chip(`est-km-${km}`, F.number(km), km === est.kmPerMonth, () => setKm(km, true), { km: String(km) })),
+          other)),
+      h("div", { class: "field" },
+        h("span", { class: "field-label", id: "est-terms-label", text: "Laufzeiten (Monate)" }),
+        h("div", { class: "chips", role: "group", "aria-labelledby": "est-terms-label" },
+          termOptions.map((term) => chip(`est-term-${term}`, String(term), est.terms.includes(term), () => toggleTerm(term))))));
+  }
+
+  // ---- result column
+
+  function estResultColumn() {
+    const dealer = estTextInput(EST_INPUT.dealer, "", onDealerInput, { inputmode: "decimal", "aria-describedby": "est-dealer-hint est-notes-dealer" });
+    const transfer = h("button", { type: "button", class: "btn btn-primary", id: "est-transfer-toggle", "aria-expanded": "false", "aria-controls": "est-transfer", text: "In Offerte übernehmen…" });
+    transfer.addEventListener("click", () => {
+      estTransferOpen = !estTransferOpen;
+      renderTransferPanel();
+    });
+    const copy = h("button", { type: "button", class: "btn", id: "est-copy-button", text: "Händler-Vorschlag kopieren" });
+    copy.addEventListener("click", copyDealerProposal);
+    return h("section", { class: "est-result", id: "est-result", "aria-labelledby": "est-result-title" },
+      h("h2", { class: "est-result-title", id: "est-result-title", text: "Schätzung" }),
+      h("p", { class: "sr-only", id: "est-live", "aria-live": "polite" }),
+      h("div", { class: "est-res-main", id: "est-res-main" }),
+      h("details", { class: "est-breakdown", id: "est-breakdown", open: true },
+        h("summary", {}, h("span", { id: "est-bd-title", text: "Aufschlüsselung" }), h("span", { class: "est-bd-sub", text: "CHF pro Monat" })),
+        h("div", { class: "est-bd-body", id: "est-bd-body" }),
+        h("div", { class: "field est-dealer", id: "est-wrap-dealer" },
+          h("label", { class: "field-label", for: EST_INPUT.dealer, text: "Händler verlangt (CHF inkl. MwSt)" }),
+          dealer,
+          h("span", { class: "field-hint", id: "est-dealer-hint" }),
+          h("div", { class: "est-notes", id: "est-notes-dealer" }))),
+      h("p", { class: "est-foot", id: "est-foot" }),
+      h("div", { class: "est-actions" }, transfer, copy),
+      h("div", { class: "est-transfer", id: "est-transfer", hidden: true }),
+      h("div", { class: "est-copy", id: "est-copy", hidden: true }));
+  }
+
+  // "Händler verlangt": a wish for the selected term (empty = the proposal). The engine scales all
+  // terms by the same factor; a wish it cannot use comes back as the warning dealerRequestIgnored.
+  function onDealerInput(raw, input) {
+    const t = raw.trim();
+    const term = est.selectedTerm;
+    if (!t) {
+      markUnreadable(input, false);
+      if (est.dealerRequest?.term === term) {
+        est.dealerRequest = null;
+        estChanged();
+      }
+      return;
+    }
+    const n = L.parseChf(t);
+    markUnreadable(input, n === null);
+    if (n === null) return;
+    est.dealerRequest = { term, dIncl: n };
+    estChanged();
+  }
+
+  function removeDealerAdjustment() {
+    est.dealerRequest = null;
+    const input = document.getElementById(EST_INPUT.dealer);
+    if (input) {
+      input.value = "";
+      input.classList.remove("is-invalid");
+    }
+    estChanged(true);
+    input?.focus({ preventScroll: true });
+  }
+
+  function selectTerm(term) {
+    if (est.selectedTerm !== term) {
+      est.selectedTerm = term;
+      estChanged(true);
+    }
+    document.getElementById(`est-row-${term}`)?.focus({ preventScroll: true });
+  }
+
+  function readbackText(res) {
+    const v = res.vehicle;
+    const parts = [];
+    const age = (a) => F.number(round1(a), "de", 1);
+    const regFuture = res.warnings.some((w) => w.code === "firstRegFuture");
+    // Labels and units stay with their number when the line wraps (non-breaking spaces).
+    if (v.firstReg && !regFuture && (!v.isNew || res.a0 > 0)) parts.push(`EZ\u00a0${monthYearText(v.firstReg)} (${age(res.a0)}\u00a0J.)`);
+    else if (v.firstReg && !v.isNew) parts.push(`EZ\u00a0${monthYearText(v.firstReg)}`);
+    if (!v.isNew && (!v.firstReg || regFuture) && res.a0 > 0) parts.push(`Alter ≈\u00a0${age(res.a0)}\u00a0J. (geschätzt)`);
+    if (v.km !== null) parts.push(`${F.number(v.km)}\u00a0km`);
+    else if (!v.isNew && res.k0 > 0) parts.push(`≈\u00a0${F.number(res.k0)}\u00a0km (geschätzt)`);
+    if (v.ps) parts.push(`${F.number(v.ps)}\u00a0PS`);
+    if (v.fuel) parts.push(FUEL_OPTIONS.find(([key]) => key === v.fuel)[1]);
+    if (est.vehicle.gearbox) parts.push(GEARBOX_OPTIONS.find(([key]) => key === est.vehicle.gearbox)[1]);
+    if (v.price !== null) parts.push(`${F.chf(v.price)}${v.priceVatExcl ? " exkl. MwSt" : ""}`);
+    if (F.isNum(res.newPriceUsed)) parts.push(res.newPriceEstimated ? `Neupreis\u00a0≈\u00a0${F.number(res.newPriceUsed)} (geschätzt)` : `Neupreis\u00a0${F.number(res.newPriceUsed)}`);
+    else if (v.newPrice !== null) parts.push(`Neupreis\u00a0${F.number(v.newPrice)}`);
+    // The dot ends a line instead of starting the next one.
+    return parts.length ? [v.isNew ? "Neu" : "Occasion", ...parts].join("\u00a0· ") : "";
+  }
+
+  // What a click on a "Bitte prüfen" item does.
+  function warningAction(w) {
+    if (w.code === "dealerRequestIgnored") return () => focusEstInput(EST_INPUT.dealer);
+    if (w.code === "vatFallback") return () => openSettings("defaults");
+    return EST_INPUT[w.field] ? () => focusEstInput(EST_INPUT[w.field]) : null;
+  }
+
+  function focusEstInput(id) {
+    const input = document.getElementById(id);
+    if (!input) return;
+    const details = input.closest("details");
+    if (details) details.open = true;
+    input.scrollIntoView({ behavior: "smooth", block: "center" });
+    input.focus({ preventScroll: true });
+  }
+
+  function estChecklist(fixes) {
+    return h("div", { class: "checklist est-checklist" },
+      h("strong", { text: `Bitte prüfen (${fixes.length})` }),
+      h("ul", {}, fixes.map((w) => {
+        const action = warningAction(w);
+        if (!action) return h("li", { text: w.text });
+        const btn = h("button", { type: "button", text: w.text });
+        btn.addEventListener("click", action);
+        return h("li", {}, btn);
+      })));
+  }
+
+  function estTable(res) {
+    const example = state.settings.pricing.example;
+    const na = (row) => h("td", { class: "est-num est-na", title: row.error || "Keine Angabe", text: "–" });
+    return h("div", { class: "est-table-wrap" },
+      h("table", { class: "est-table" },
+        h("caption", { text: `Pro Monat bei ${F.number(res.kmPerMonth)} km/Monat${example ? " · BEISPIEL" : ""}` }),
+        h("thead", {},
+          h("tr", { class: "est-group-row" },
+            h("td", {}),
+            h("th", { scope: "col", class: "est-num", text: "Für die Offerte" }),
+            h("th", { scope: "col", class: "est-num", text: "Für den Händler" })),
+          h("tr", {},
+            h("th", { scope: "col", text: "Laufzeit" }),
+            h("th", { scope: "col", class: "est-num est-col-price", text: "Kundenpreis exkl. MwSt" }),
+            h("th", { scope: "col", class: "est-num", title: "Dealer Compensation – deckt Wertverlust, Zins, Unterhalt, Steuern, Einlösung", text: "Händler\u00advergütung inkl. MwSt" }))), // soft hyphen: fits narrow phones
+        h("tbody", {}, res.rows.map((row) => {
+          const selected = row.term === est.selectedTerm;
+          const btn = h("button", { type: "button", class: "est-term", id: `est-row-${row.term}`, "aria-pressed": selected ? "true" : "false", text: `${row.term} Mte` });
+          btn.addEventListener("click", () => selectTerm(row.term));
+          return h("tr", { class: selected ? "is-selected" : null },
+            h("th", { scope: "row" }, btn),
+            row.error || !F.isNum(row.pExcl) ? na(row) : h("td", { class: "est-num est-col-price", text: F.chf(row.pExcl) }),
+            F.isNum(row.dIncl) ? h("td", { class: "est-num", text: F.chf(row.dIncl) }) : na(row));
+        }))));
+  }
+
+  function renderEstimateResult() {
+    clearTimeout(estRenderTimer);
+    estRenderTimer = 0;
+    const main = $("#est-res-main");
+    if (!main) return;
+    const res = computeEstimate();
+    lastEstimate = res;
+    const p = state.settings.pricing;
+    const hasPrice = res.vehicle.price !== null;
+    const active = document.activeElement;
+    const refocus = active && main.contains(active) && active.id ? active.id : "";
+
+    const parts = [];
+    if (p.example) {
+      const importBtn = button("Werte importieren", () => pickFile(importSettings), "btn-primary btn-sm", "est-import");
+      parts.push(h("div", { class: "est-banner", role: "note" },
+        h("p", { text: "Beispielwerte – keine echten CARIFY-Zahlen. Importiere zuerst die Datei «carify-preisschaetzung.json» (intern abgelegt)." }),
+        importBtn));
+    }
+    const readback = readbackText(res);
+    if (readback) parts.push(h("p", { class: "est-readback", text: readback }));
+    if (!hasPrice) {
+      parts.push(h("p", { class: "empty est-empty", text: "Füg ein Inserat ein oder gib den Preis ein – dann siehst du hier Kundenpreis und Händlervergütung pro Laufzeit." }));
+    } else {
+      const fixes = res.warnings.filter((w) => w.level === "fix");
+      if (fixes.length) parts.push(estChecklist(fixes));
+      if (res.errors.length) parts.push(h("p", { class: "est-error", text: res.errors.join(" ") }));
+      if (res.dealerAdjustPct !== 0) {
+        const chip = h("button", { type: "button", class: "chip est-adjust", title: "Anpassung entfernen – wieder der Vorschlag", text: `Händlervergütung ${signed(res.dealerAdjustPct, F.decimal(Math.abs(res.dealerAdjustPct)))} % angepasst ✕` });
+        chip.addEventListener("click", removeDealerAdjustment);
+        parts.push(h("div", { class: "est-adjust-row" }, chip));
+      }
+      if (res.rows.length) {
+        parts.push(estTable(res));
+        parts.push(h("p", { class: "est-ins", text: `Versicherung (geschätzt): ca. ${F.chf(Math.round(res.rows[0].insMonth))} / Mt. – im Kundenpreis enthalten.` }));
+      }
+    }
+    main.replaceChildren(...parts);
+    if (refocus) document.getElementById(refocus)?.focus({ preventScroll: true });
+
+    const row = hasPrice ? res.rows.find((r) => r.term === est.selectedTerm) || res.rows[0] : null;
+    renderBreakdown(res, row);
+    renderFieldNotes(res);
+
+    const foot = $("#est-foot");
+    foot.hidden = !row;
+    foot.textContent = `${EST_FOOT} Werte: ${p.label}${p.importedAt ? ` · importiert ${F.date(p.importedAt)}` : ""}.`;
+
+    let blocked = "";
+    if (p.example) blocked = "Erst echte Werte importieren";
+    else if (!hasPrice) blocked = "Zuerst den Preis im Inserat eintragen";
+    else if (!res.ok) blocked = "Keine gültigen Preise – bitte Eingaben prüfen";
+    for (const btn of [$("#est-transfer-toggle"), $("#est-copy-button")]) {
+      btn.disabled = Boolean(blocked);
+      if (blocked) btn.title = blocked;
+      else btn.removeAttribute("title");
+    }
+    if (blocked && estTransferOpen) {
+      estTransferOpen = false;
+      renderTransferPanel();
+    }
+    if (blocked) $("#est-copy").hidden = true;
+
+    clearTimeout(estLiveTimer);
+    estLiveTimer = setTimeout(() => {
+      const live = $("#est-live");
+      if (!live) return;
+      live.textContent = row && F.isNum(row.pExcl) ? `${row.term} Mte: Kundenpreis ${F.chf(row.pExcl)} exkl. MwSt, Händlervergütung ${F.chf(row.dIncl)} inkl. MwSt.` : "";
+    }, 600);
+  }
+
+  function renderBreakdown(res, row) {
+    const box = $("#est-breakdown");
+    if (!box) return;
+    box.hidden = !row;
+    if (!row) return;
+    const p = state.settings.pricing;
+    const c = row.partsChf;
+    $("#est-bd-title").textContent = `Aufschlüsselung ${row.term} Monate`;
+    const line = (label, detail, amount, cls) => h("div", { class: `est-bd-row ${cls || ""}` },
+      h("dt", {}, label, detail ? h("span", { class: "est-bd-detail", text: ` ${detail}` }) : null),
+      h("dd", { text: amount }));
+    const amount = (n) => (F.isNum(n) ? F.number(n) : "–");
+    const change = row.startNet > 0 ? Math.round((row.endNet / row.startNet - 1) * 100) : 0;
+    const body = [
+      h("p", { class: "est-bd-context", text: `Fahrzeugwert netto: ${F.chf(Math.round(row.startNet))} heute → ≈ ${F.number(Math.round(row.endNet))} nach ${row.term} Mt. (${signed(change, String(Math.abs(change)))} %)` }),
+      h("h3", { class: "est-bd-head", text: "Händlervergütung" }),
+      h("dl", { class: "est-bd-list" },
+        line("Wertverlust", p.depreciationCoveragePct !== 100 ? `(${F.decimal(p.depreciationCoveragePct)} % gedeckt)` : "", amount(c.depreciation)),
+        line("Zins", `${F.decimal(p.interestPct)} % auf Ø Fahrzeugwert`, amount(c.interest)),
+        line("Service & Verschleiss", "", amount(c.maintenance)),
+        line("Steuern & Vignette", "", amount(c.taxes)),
+        line("Einlösung & Übergabe", `einmalig ${F.chf(p.oneTime.registration + p.oneTime.handover)}, verteilt`, amount(c.oneTime)),
+        c.markup ? line("Händler-Zuschlag", `${F.decimal(p.dealerMarkupPct)} %`, amount(c.markup)) : null,
+        c.adjust ? line("Anpassung", "Händler-Wunsch", signed(c.adjust, F.number(Math.abs(c.adjust)))) : null,
+        line("= Händlervergütung exkl. MwSt", "", F.isNum(row.dExcl) ? F.chf(row.dExcl) : "–", "est-bd-sum"),
+        line("→ inkl. MwSt", `${F.decimal(res.vatRate)} %`, F.isNum(row.dIncl) ? F.chf(row.dIncl) : "–", "est-bd-total")),
+    ];
+    if (row.error || !F.isNum(row.pIncl)) {
+      body.push(h("p", { class: "est-error", text: row.error || "Kein Kundenpreis – bitte Eingaben prüfen." }));
+    } else {
+      // Whole francs as shown; the rounding remainder goes to the margin so the sum is exact.
+      const ins = Math.round(row.insMonth);
+      const fee = Math.round(row.fee);
+      const vat = Math.round(row.vatShare);
+      const margin = P.round2(row.pIncl - row.dIncl - ins - fee - vat);
+      const pct = F.isNum(row.marginPct) ? `${F.decimal(row.marginPct)} %, Ziel ${F.decimal(row.targetPct)} %` : `Ziel ${F.decimal(row.targetPct)} %`;
+      body.push(
+        h("h3", { class: "est-bd-head", text: "Kundenpreis" }),
+        h("dl", { class: "est-bd-list" },
+          line("Händlervergütung inkl. MwSt", "", amount(row.dIncl)),
+          line("+ Versicherung", "", amount(ins)),
+          line("+ Zahlungsgebühren", `${F.decimal(p.paymentFeePct)} %`, amount(fee)),
+          line("+ MwSt auf CARIFY-Anteil", "", amount(vat)),
+          line("+ Marge", `(${pct})`, amount(margin)),
+          line("= Kundenpreis inkl. MwSt", "", F.chf(row.pIncl), "est-bd-sum"),
+          line("→ exkl. MwSt", "für die Offerte", F.chf(row.pExcl), "est-bd-total")));
+    }
+    const infos = res.warnings.filter((w) => w.level === "info" && w.code !== "dealerAdjusted");
+    if (infos.length) body.push(h("ul", { class: "est-infos" }, infos.map((w) => h("li", { text: w.text }))));
+    $("#est-bd-body").replaceChildren(...body);
+
+    // The wish field shows the wish of this term; other terms show the proposal as placeholder.
+    const input = document.getElementById(EST_INPUT.dealer);
+    const wish = est.dealerRequest;
+    if (input && document.activeElement !== input) {
+      input.value = wish && wish.term === row.term ? String(wish.dIncl) : "";
+      input.classList.remove("is-invalid");
+    }
+    if (input) input.placeholder = `Vorschlag ${F.number(row.dInclProposed)}`;
+    const hint = $("#est-dealer-hint");
+    if (hint) {
+      hint.textContent = wish && wish.term !== row.term && res.dealerAdjustPct !== 0
+        ? `Wunsch ${F.chf(wish.dIncl)} bei ${wish.term} Mte – gilt anteilig für alle Laufzeiten.`
+        : `Leer = Vorschlag. Ein Betrag für ${row.term} Mte passt alle Laufzeiten anteilig an.`;
+    }
+    const ignored = res.warnings.find((w) => w.code === "dealerRequestIgnored");
+    $("#est-notes-dealer")?.replaceChildren(...(ignored ? [h("span", { class: "est-field-note", text: ignored.text })] : []));
+    if (input) {
+      input.classList.toggle("est-invalid", Boolean(ignored));
+      if (ignored || input.classList.contains("is-invalid")) input.setAttribute("aria-invalid", "true");
+      else input.removeAttribute("aria-invalid");
+    }
+  }
+
+  // ---- transfer into an offer
+
+  function transferKmOptions() {
+    return intSet([...(state.settings.defaults.kmPackages || []), est.kmPerMonth, ...est.transferKms], 1, 20000);
+  }
+
+  function renderTransferPanel() {
+    const box = $("#est-transfer");
+    if (!box) return;
+    $("#est-transfer-toggle")?.setAttribute("aria-expanded", String(estTransferOpen));
+    box.hidden = !estTransferOpen;
+    if (!estTransferOpen) {
+      box.replaceChildren();
+      return;
+    }
+    if (!est.transferKms.length) est.transferKms = [est.kmPerMonth];
+    const chips = transferKmOptions().map((km) => {
+      const on = est.transferKms.includes(km);
+      const btn = h("button", { type: "button", class: "chip", id: `est-tr-${km}`, "aria-pressed": on ? "true" : "false", text: F.number(km) });
+      btn.addEventListener("click", () => {
+        if (on && est.transferKms.length === 1) {
+          toast("Mindestens ein KM-Paket wählen.");
+          return;
+        }
+        est.transferKms = on ? est.transferKms.filter((k) => k !== km) : [...est.transferKms, km].sort((a, b) => a - b);
+        scheduleEstimateSave();
+        renderTransferPanel();
+        document.getElementById(`est-tr-${km}`)?.focus({ preventScroll: true });
+      });
+      return btn;
+    });
+    const isOffer = state.doc?.type === "offer";
+    const items = [
+      h("div", { class: "field" },
+        h("span", { class: "field-label", id: "est-tr-label", text: "KM-Pakete in der Offerte" }),
+        h("div", { class: "chips", role: "group", "aria-labelledby": "est-tr-label" }, chips)),
+      h("p", { class: "field-hint", text: "Laufzeiten wie oben gewählt. Preise exkl. MwSt, pro KM-Paket neu gerechnet. Versicherung ist im Preis enthalten – kein Aufpreis." }),
+      h("div", { class: "est-transfer-actions" },
+        isOffer ? button("Zur offenen Offerte hinzufügen", () => transferEstimate("open"), "btn-sm", "est-to-open") : null,
+        button("Neue Offerte", () => transferEstimate("new"), "btn-primary btn-sm", "est-to-new")),
+      isOffer ? h("p", { class: "field-hint", text: `Offen: ${docTitle(state.doc)}` }) : null,
+    ];
+    box.replaceChildren(...items.filter(Boolean));
+  }
+
+  // The vehicle for the offer: one price per term and km package (CHF/month excl. VAT), insurance
+  // included in the price (no surcharge). The km chosen above uses the estimate shown (incl. an exact
+  // dealer wish); other packages are computed again with the same dealer factor.
+  function offerVehicleFromEstimate() {
+    const s = state.settings;
+    const main = computeEstimate();
+    if (s.pricing.example || !main.ok) return null;
+    const terms = main.rows.map((r) => r.term);
+    const kms = intSet(est.transferKms.length ? est.transferKms : [est.kmPerMonth], 1, 20000);
+    const factor = main.dealerFactor !== 1 ? main.dealerFactor : undefined;
+    const results = new Map(kms.map((km) => [km, km === est.kmPerMonth ? main
+      : P.estimate(est.vehicle, { kmPerMonth: km, terms, vatRate: s.defaults.vatRate, dealerFactor: factor }, s.pricing)]));
+    const car = main.vehicle;
+    const v = M.newVehicle(s, kms, terms);
+    v.model = car.title.trim();
+    v.year = !car.isNew && /^\d{4}-/.test(car.firstReg) ? car.firstReg.slice(0, 4) : today().slice(0, 4);
+    v.fuel = OFFER_FUEL[car.fuel] || "";
+    v.gearbox = OFFER_GEARBOX[est.vehicle.gearbox] || "";
+    v.link = car.url;
+    for (const row of v.rows) {
+      for (const km of kms) {
+        const r = results.get(km).rows.find((x) => x.term === row.months);
+        row.prices[km] = r && !r.error && F.isNum(r.pExcl) ? r.pExcl : null;
+      }
+      row.insurance = null;
+      row.plan = "";
+    }
+    return v;
+  }
+
+  function transferEstimate(mode) {
+    const v = offerVehicleFromEstimate();
+    if (!v) return;
+    flushEstimateSave();
+    if (mode === "open" && state.doc?.type === "offer") {
+      update((d) => {
+        // Replace the untouched starter vehicle instead of adding next to it.
+        const first = d.offer.vehicles[0];
+        if (d.offer.vehicles.length === 1 && !first.model.trim() && !M.offerOptions(d).length) d.offer.vehicles = [v];
+        else d.offer.vehicles.push(v);
+      }, { structural: true });
+      hideEstimate({ restoreScroll: false });
+      setView("edit");
+      const sec = $("#sec-vehicles");
+      if (sec) {
+        sec.open = true;
+        [...sec.querySelectorAll(".card")].pop()?.scrollIntoView({ block: "nearest" });
+      }
+      toast("Fahrzeug zur Offerte hinzugefügt – Preise prüfen.");
+      return;
+    }
+    const doc = M.newDocument("offer", state.settings, today());
+    doc.ownerId = defaultOwner();
+    doc.offer.vehicles = [v];
+    doc.offer.indicative = true;
+    addDoc(doc);
+    hideEstimate({ restoreScroll: false });
+    setView("edit");
+    toast("Offerte erstellt – Kunde ergänzen, Preise prüfen.");
+    focusFirstField();
+  }
+
+  // ---- dealer proposal (no customer price, margin or insurance)
+
+  function dealerProposalText(res) {
+    const v = res.vehicle;
+    const head = [v.title.trim() || "Fahrzeug"];
+    if (v.isNew) head.push("Neu");
+    else if (v.firstReg) head.push(`EZ ${monthYearText(v.firstReg)}`);
+    if (v.km !== null) head.push(`${F.number(v.km)} km`);
+    const lines = [
+      `${head.join(", ")}${v.url ? ` – ${v.url}` : ""}`,
+      `Vorschlag Händlervergütung pro Monat bei ${F.number(res.kmPerMonth)} km/Monat:`,
+    ];
+    for (const row of res.rows) {
+      if (F.isNum(row.dIncl) && F.isNum(row.dExcl)) lines.push(`${row.term} Monate: CHF ${F.number(row.dIncl)} inkl. MwSt (${F.number(row.dExcl)} exkl.)`);
+    }
+    return lines.join("\n");
+  }
+
+  async function copyDealerProposal() {
+    const res = computeEstimate();
+    if (state.settings.pricing.example || !res.ok) return;
+    const text = dealerProposalText(res);
+    const box = $("#est-copy");
+    try {
+      await navigator.clipboard.writeText(text);
+      box.hidden = true;
+      box.replaceChildren();
+      toast("Händler-Vorschlag kopiert");
+    } catch {
+      const area = h("textarea", { class: "input est-copy-text", id: "est-copy-text", rows: String(Math.min(10, text.split("\n").length + 1)), readonly: true });
+      area.value = text;
+      box.replaceChildren(h("label", { class: "field-label", for: "est-copy-text", text: "Händler-Vorschlag zum Kopieren" }), area);
+      box.hidden = false;
+      area.focus();
+      area.select();
+      toast("Kopieren ging nicht – Text unten markieren.");
+    }
+  }
+
+  // ---- bookmarklet: #preis=<base64url JSON> (untrusted, checked by CarifyListing)
+
+  function handleHash() {
+    const hash = location.hash;
+    if (!hash.startsWith("#preis=")) return;
+    // Remove it at once: the data must not stay in the address bar or the history.
+    history.replaceState(null, "", location.pathname + location.search);
+    let result = null;
+    try {
+      const payload = hash.length <= 200000 ? L.decodePayload(hash) : null;
+      result = payload ? L.fromPayload(payload) : null;
+    } catch {
+      result = null;
+    }
+    if (!result) {
+      toast("Inserat-Daten konnten nicht gelesen werden.");
+      return;
+    }
+    if (result.versionMismatch) {
+      toast("Bitte Lesezeichen-Knopf neu einrichten.");
+      return;
+    }
+    // A new car: replace the vehicle, keep the subscription options.
+    if (!estimateOpen()) est = loadEstimate();
+    const vehicle = emptyEstVehicle();
+    const taken = result.found.filter((f) => EST_FIELDS.includes(f));
+    for (const f of taken) vehicle[f] = result.vehicle[f];
+    vehicle.url = result.vehicle.url || "";
+    est.vehicle = vehicle;
+    est.dealerRequest = null;
+    saveEstimateNow();
+    try {
+      localStorage.setItem(KEYS.bookmarklet, "1");
+    } catch {
+      /* private mode: the guide just keeps its first title */
+    }
+    showEstimate({ keepState: true });
+    const summary = foundSummary(taken);
+    estPaste = { ...noPasteStatus(), text: summary || "Keine Fahrzeugdaten gefunden – bitte Felder ausfüllen.", warn: !summary, notes: result.warnings.map((w) => w.text), link: vehicle.url };
+    renderPasteStatus();
+    toast("Inserat übernommen – kurz prüfen.");
+    if (window.matchMedia("(max-width: 960px)").matches) $("#est-result")?.scrollIntoView({ block: "start" });
   }
 
   // ---------------------------------------------------------------------------
@@ -1461,8 +2711,15 @@
     $("#drafts-export").addEventListener("click", exportDrafts);
     $("#drafts-import").addEventListener("click", () => pickFile(importDrafts));
 
+    $("#estimate-button").addEventListener("click", () => (estimateOpen() ? hideEstimate() : showEstimate()));
+    window.addEventListener("hashchange", handleHash);
+
     $("#settings-button").addEventListener("click", () => openSettings());
-    $("#settings-dialog").addEventListener("close", () => renderEditor());
+    $("#settings-dialog").addEventListener("close", () => {
+      renderEditor();
+      // Settings (km packages, terms, VAT, calculation) may have changed behind the dialog.
+      if (estimateOpen()) renderEstimate({ keepScroll: true });
+    });
     $("#banner-import").addEventListener("click", () => pickFile(importSettings));
     $("#banner-settings").addEventListener("click", () => openSettings("company"));
     $("#file-input").addEventListener("change", onFilePicked);
@@ -1479,9 +2736,15 @@
     $("#tab-edit").addEventListener("click", () => setView("edit"));
     $("#tab-preview").addEventListener("click", () => setView("preview"));
 
-    window.addEventListener("pagehide", flushSave);
+    window.addEventListener("pagehide", () => {
+      flushSave();
+      flushEstimateSave();
+    });
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") flushSave();
+      if (document.visibilityState === "hidden") {
+        flushSave();
+        flushEstimateSave();
+      }
     });
     window.addEventListener("beforeprint", beforePrint);
     window.addEventListener("afterprint", afterPrint);
@@ -1498,6 +2761,7 @@
         schedulePreview(0);
         updateBanner();
         if ($("#settings-dialog").open) renderSettings();
+        if (estimateOpen()) renderEstimate({ keepScroll: true });
       } else if (e.key === KEYS.docs) {
         const current = state.doc?.id;
         state.docs = loadDocs(state.settings);
@@ -1508,6 +2772,10 @@
           renderEditor();
           schedulePreview(0);
         }
+        // The back button names the open document.
+        const back = $("#est-back .est-back-text");
+        if (back && state.doc) back.textContent = `← Zurück zu «${docTitle(state.doc)}»`;
+        if (estTransferOpen) renderTransferPanel();
       }
     });
   }
@@ -1531,6 +2799,14 @@
     $("#drafts-count").textContent = String(state.docs.length);
     renderEditor();
     renderPreview().then(() => {
+      // A listing from the bookmarklet (#preis=…) opens the Preisschätzung, after the first
+      // preview was paginated with the workspace visible.
+      try {
+        handleHash();
+      } catch (err) {
+        console.error(err);
+        toast("Inserat-Daten konnten nicht gelesen werden.");
+      }
       document.body.dataset.ready = "1";
     });
   }

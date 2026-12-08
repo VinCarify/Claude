@@ -8,7 +8,8 @@
 //   PLAYWRIGHT_BROWSERS_PATH  defaults to /opt/pw-browsers
 //   PLAYWRIGHT_MODULE         optional absolute path to the playwright package
 //
-// Uses only fake data (test/fixtures/settings.fake.json). Never runs "playwright install".
+// Uses only fake data (test/fixtures/settings.fake.json, test/fixtures/pricing.fake.json and the
+// invented listings below). Never runs "playwright install".
 
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
@@ -19,12 +20,61 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
+import { loadLib } from "./load.mjs";
 
 process.env.PLAYWRIGHT_BROWSERS_PATH ??= "/opt/pw-browsers";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const screenshotDir = process.env.SCREENSHOT_DIR || path.join(os.tmpdir(), "offerten-screens");
 const SETTINGS_FIXTURE = path.join(root, "test", "fixtures", "settings.fake.json");
+const PRICING_FIXTURE = path.join(root, "test", "fixtures", "pricing.fake.json");
+
+// Preisschätzung: invented listings only (no real listing ids, prices or dealers).
+const Listing = loadLib("listing.js").CarifyListing;
+
+// Listing text as copied from a portal page (Ctrl+A, Ctrl+C), with page noise, a leasing rate and a
+// "similar vehicles" block that must not count.
+const LISTING_TITLE = "Skoda Octavia Combi 2.0 TDI Muster Edition";
+const LISTING_TEXT = [
+  "Zurück zur Trefferliste",
+  "Merken  Teilen",
+  LISTING_TITLE,
+  "CHF 28'900.–",
+  "Leasing ab CHF 329.–/Mt.",
+  "Neupreis CHF 46'800.–",
+  "Fahrzeugzustand", "Occasion",
+  "Erstzulassung", "03.2022",
+  "Kilometer", "48'500 km",
+  "Getriebe", "Automat",
+  "Treibstoff", "Diesel",
+  "Leistung", "150 PS (110 kW)",
+  "Muster Garage AG, 9999 Testhausen",
+  "Ähnliche Fahrzeuge",
+  "VW Golf Variant Muster", "CHF 21'500.–", "12'000 km", "Benzin",
+].join("\n");
+
+// What the bookmarklet sends in #preis=… (JSON-LD of the page plus its visible text).
+const HASH_LISTING = {
+  v: 1,
+  url: "https://www.autoscout24.ch/de/d/audi-a4-avant-muster-11111111",
+  title: "AUDI A4 Avant Muster kaufen - AutoScout24",
+  ld: [{
+    "@type": "Car",
+    name: "AUDI A4 Avant 40 TDI Muster",
+    brand: { name: "AUDI" },
+    offers: { price: "31900", priceCurrency: "CHF" },
+    mileageFromOdometer: { value: 52000, unitCode: "KMT" },
+    fuelType: "Diesel",
+    vehicleTransmission: "Automatik",
+  }],
+  text: "Erstzulassung\n06.2021\nNeupreis\nCHF 61'200.–\nLeistung\n204 PS",
+};
+const HASH_PAYLOAD = Listing.encodePayload(HASH_LISTING);
+const HASH_TITLE = "Audi A4 Avant 40 TDI Muster";
+
+// On a phone: only the link is pasted, the name comes from it.
+const MOBILE_LINK = "https://www.autoscout24.ch/de/d/toyota-yaris-cross-muster-23456789";
+const MOBILE_HINT = Listing.hintsFromUrl(MOBILE_LINK);
 
 // --------------------------------------------------------------------------- playwright
 
@@ -172,6 +222,121 @@ async function savePdf(page, name) {
   await page.emulateMedia({ media: "screen" });
   await writeFile(path.join(screenshotDir, `${name}.pdf`), pdf);
   return pdfInfo(pdf);
+}
+
+// --------------------------------------------------------------------------- Preisschätzung helpers
+
+// "CHF 1’239", "+55.50", "−12" (U+2212) → number; "–" or "" → NaN
+function amount(text) {
+  const cleaned = norm(text).replace(/\u2212/g, "-").replace(/CHF|'|\s|\+/g, "");
+  return cleaned === "" ? NaN : Number(cleaned);
+}
+
+// 28900 → "28'900" (CH grouping as after norm())
+const grouped = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, "'");
+
+function todayCh() {
+  const d = new Date();
+  return `${String(d.getDate()).padStart(2, "0")}.${String(d.getMonth() + 1).padStart(2, "0")}.${d.getFullYear()}`;
+}
+
+// Clicks a button that opens the (hidden) file input and hands it the file.
+async function pickFile(page, trigger, file) {
+  const chooser = page.waitForEvent("filechooser");
+  await trigger.click();
+  await (await chooser).setFiles(file);
+}
+
+async function expectToast(page, text) {
+  try {
+    await page.waitForFunction((expected) => {
+      const el = document.querySelector("#toast");
+      return Boolean(el) && !el.hidden && el.textContent === expected;
+    }, text, { timeout: 5000 });
+  } catch {
+    assert.fail(`toast «${text}» expected, got «${await page.locator("#toast").textContent()}»`);
+  }
+}
+
+// The toast covers the bottom of the viewport for 3.2 s: hide it before a screenshot.
+async function hideToast(page) {
+  await page.evaluate(() => {
+    document.querySelector("#toast").hidden = true;
+  });
+}
+
+// The estimate table as numbers: customer price excl. VAT and dealer compensation incl. VAT per term.
+async function estimateRows(view) {
+  const rows = await view.locator(".est-table tbody tr").evaluateAll((trs) => trs.map((tr) => ({
+    cells: [...tr.children].map((cell) => cell.textContent),
+    selected: tr.classList.contains("is-selected"),
+  })));
+  return rows.map(({ cells: [term, price, dealer], selected }) => ({ term: parseInt(term, 10), price: amount(price), dealer: amount(dealer), selected }));
+}
+
+// The breakdown adds up (dealer parts = Händlervergütung exkl. MwSt, customer parts = Kundenpreis
+// inkl. MwSt) and ends in the numbers of the selected table row.
+async function checkBreakdown(view, label) {
+  const lists = (await view.locator("#est-breakdown .est-bd-list").evaluateAll((dls) => dls.map((dl) =>
+    [...dl.querySelectorAll(".est-bd-row")].map((row) => [row.querySelector("dt").textContent, row.querySelector("dd").textContent]))))
+    .map((rows) => rows.map(([text, value]) => [norm(text), value]));
+  assert.equal(lists.length, 2, `${label}: dealer and customer breakdown`);
+  const sums = (rows, sumLabel) => {
+    const i = rows.findIndex(([text]) => text === sumLabel);
+    assert.ok(i > 0 && i + 1 < rows.length, `${label}: «${sumLabel}» after its parts`);
+    return { parts: rows.slice(0, i).reduce((sum, [, value]) => sum + amount(value), 0), total: amount(rows[i][1]), converted: amount(rows[i + 1][1]) };
+  };
+  const dealer = sums(lists[0], "= Händlervergütung exkl. MwSt");
+  const customer = sums(lists[1], "= Kundenpreis inkl. MwSt");
+  assert.ok(Math.abs(dealer.parts - dealer.total) < 0.005, `${label}: dealer parts ${dealer.parts} = ${dealer.total}`);
+  assert.ok(Math.abs(customer.parts - customer.total) < 0.005, `${label}: customer parts ${customer.parts} = ${customer.total}`);
+  assert.equal(amount(lists[1][0][1]), dealer.converted, `${label}: the customer price starts from the dealer compensation incl. VAT`);
+  const selected = (await estimateRows(view)).filter((row) => row.selected);
+  assert.equal(selected.length, 1, `${label}: one selected row`);
+  assert.equal(dealer.converted, selected[0].dealer, `${label}: Händlervergütung inkl. MwSt = table`);
+  assert.equal(customer.converted, selected[0].price, `${label}: Kundenpreis exkl. MwSt = table`);
+  return { term: selected[0].term, dExcl: dealer.total, dIncl: dealer.converted, pIncl: customer.total, pExcl: customer.converted, dealerRows: lists[0] };
+}
+
+// Price grid of a vehicle card in the offer editor: km columns, and per term the prices and the
+// insurance surcharge as they stand in the inputs.
+async function priceGridOf(card) {
+  const heads = (await card.locator(".price-grid thead th").allTextContents()).map(norm);
+  const rows = await card.locator(".price-grid tbody tr").evaluateAll((trs) => trs.map((tr) => ({
+    term: Number(tr.querySelector("th").textContent),
+    prices: [...tr.querySelectorAll("td:not(.col-ins):not(.col-plan) input")].map((input) => input.value),
+    insurance: tr.querySelector(".col-ins input").value,
+  })));
+  return { kms: heads.slice(1, -2).map(amount), rows: rows.map((row) => ({ ...row, prices: row.prices.map(amount) })) };
+}
+
+// Header on phones: the buttons stay clear of the logo and inside the screen.
+async function assertHeaderFits(page, label) {
+  const { logoEnd, actionsStart, actionsEnd, width } = await page.evaluate(() => {
+    const logo = document.querySelector(".app-logo");
+    const items = [...document.querySelectorAll(".app-actions > *")].map((el) => el.getBoundingClientRect()).filter((r) => r.width > 0);
+    return {
+      logoEnd: logo.getBoundingClientRect().left + logo.scrollWidth,
+      actionsStart: Math.min(...items.map((r) => r.left)),
+      actionsEnd: Math.max(...items.map((r) => r.right)),
+      width: document.documentElement.clientWidth,
+    };
+  });
+  assert.ok(logoEnd <= actionsStart, `${label}: header buttons clear of the logo (${logoEnd} > ${actionsStart})`);
+  assert.ok(actionsEnd <= width, `${label}: header inside the screen (${actionsEnd} > ${width})`);
+}
+
+// Leaving the Preisschätzung empties it: no hidden labels or inputs stay behind, and the editor's
+// page-wide labels stay unique.
+async function assertEstimateLeft(page, label) {
+  const view = page.locator("#estimate-view");
+  assert.ok(await view.isHidden(), `${label}: Preisschätzung hidden`);
+  assert.equal(await view.evaluate((el) => el.childElementCount), 0, `${label}: Preisschätzung emptied`);
+  assert.equal(await page.getByLabel("Preis im Inserat").count(), 0, `${label}: no label «Preis im Inserat» left`);
+  assert.ok(await page.locator("#workspace").isVisible(), `${label}: editor shown`);
+  assert.equal(await page.locator("#estimate-button").getAttribute("aria-pressed"), "false", `${label}: header button released`);
+  assert.equal(await page.evaluate(() => document.body.dataset.mode ?? ""), "", `${label}: page mode reset`);
+  assert.equal(await page.getByLabel("Firma", { exact: true }).count(), 1, `${label}: editor labels stay unique`);
 }
 
 // --------------------------------------------------------------------------- scenarios
@@ -374,6 +539,386 @@ async function mobileFlow(browser, url) {
   await context.close();
 }
 
+// Preisschätzung on the desktop: listing in → dealer compensation and customer price out → offer.
+// Own context: the transfers add a draft, which would break desktopFlow's draft counts.
+async function estimateFlow(browser, url) {
+  const seen = { console: problems.console.length, csp: problems.csp.length };
+  const { context, page } = await newPage(browser, { viewport: { width: 1440, height: 1000 } });
+  await page.goto(url);
+  await page.waitForSelector("body[data-ready]");
+  await pickFile(page, page.locator("#banner-import"), SETTINGS_FIXTURE);
+  await page.waitForSelector("#setup-banner", { state: "hidden" });
+  assert.equal(await page.locator("#drafts-count").textContent(), "1");
+
+  const estButton = page.locator("#estimate-button");
+  const view = page.locator("#estimate-view");
+  const field = (label) => view.getByLabel(label, { exact: true });
+  const transferToggle = view.getByRole("button", { name: "In Offerte übernehmen…" });
+  const copyButton = view.getByRole("button", { name: "Händler-Vorschlag kopieren" });
+  const panel = view.locator("#est-transfer");
+  const caption = async () => norm(await view.locator(".est-table caption").textContent());
+
+  // 1. Open the page. With the example values nothing can be transferred or copied.
+  assert.equal(await estButton.getAttribute("aria-pressed"), "false");
+  assert.equal(await view.evaluate((el) => el.childElementCount), 0, "Preisschätzung empty while closed");
+  await estButton.click();
+  assert.ok(await view.isVisible(), "Preisschätzung shown");
+  assert.ok(await page.locator("#workspace").isHidden(), "editor hidden behind it");
+  assert.equal(await estButton.getAttribute("aria-pressed"), "true");
+  assert.equal(await page.evaluate(() => document.body.dataset.mode), "estimate");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "est-title", "focus on the heading");
+  assert.equal(norm(await view.locator("#est-back").textContent()), "← Zurück zu «Offerte (ohne Kunde)»");
+  const banner = view.locator(".est-banner");
+  assert.ok(await banner.isVisible(), "example banner");
+  assert.ok((await banner.textContent()).startsWith("Beispielwerte – keine echten CARIFY-Zahlen."), "example banner text");
+  assert.ok(await view.locator(".est-empty").isVisible(), "empty state without a price");
+  assert.ok((await transferToggle.isDisabled()) && (await copyButton.isDisabled()), "no transfer or copy with example values");
+  assert.equal(await transferToggle.getAttribute("title"), "Erst echte Werte importieren");
+
+  // 2. Paste a listing (still example values): fields and read-back line, one row per default term.
+  const pasteBox = view.getByLabel("Inserat einfügen");
+  await pasteBox.fill(LISTING_TEXT);
+  await view.getByRole("button", { name: "Übernehmen", exact: true }).click();
+  assert.equal(norm(await view.locator("#est-paste-status").textContent()), "✓ Gefunden: Bezeichnung, Preis, Erstzulassung, km, PS, Treibstoff, Getriebe, Neupreis");
+  assert.equal(await pasteBox.inputValue(), "", "pasted text is not kept");
+  assert.equal(await field("Bezeichnung").inputValue(), LISTING_TITLE);
+  assert.ok(await view.getByRole("radio", { name: "Occasion" }).isChecked());
+  assert.equal(await field("Erstzulassung").inputValue(), "03.2022");
+  assert.equal(norm(await field("Kilometerstand").inputValue()), "48'500");
+  assert.equal(await field("Leistung (PS)").inputValue(), "150");
+  assert.equal(await field("Treibstoff").inputValue(), "diesel");
+  assert.equal(await field("Getriebe").inputValue(), "automatic");
+  assert.equal(norm(await field("Preis im Inserat (CHF, inkl. MwSt)").inputValue()), "28'900", "listing price, not the leasing rate or a similar car");
+  assert.equal(norm(await field("Neupreis / Katalogpreis (CHF)").inputValue()), "46'800");
+  assert.match(norm(await view.locator(".est-readback").textContent()),
+    /^Occasion · EZ 03\.2022 \(\d+\.\d J\.\) · 48'500 km · 150 PS · Diesel · Automatik · CHF 28'900 · Neupreis 46'800$/);
+  const stored = await page.evaluate(() => localStorage.getItem("carify.offerten.estimate"));
+  assert.ok(stored.includes(LISTING_TITLE) && !stored.includes("Leasing") && !stored.includes("Golf"), "the raw listing text is never stored");
+  assert.equal(await caption(), "Pro Monat bei 1'750 km/Monat · BEISPIEL");
+  assert.deepEqual((await estimateRows(view)).map((row) => row.term), [3, 6, 12, 24, 36], "one row per default term");
+  assert.ok(await transferToggle.isDisabled(), "example values still block the transfer");
+  assert.equal(await transferToggle.getAttribute("title"), "Erst echte Werte importieren");
+
+  // 3. Import the (invented) calculation through the banner: the transfer opens up.
+  await pickFile(page, view.getByRole("button", { name: "Werte importieren" }), PRICING_FIXTURE);
+  await expectToast(page, "Kalkulation «Testwerte (erfunden)» übernommen (40 Werte) ✓");
+  assert.equal(await view.locator(".est-banner").count(), 0, "banner gone after the import");
+  assert.equal(await caption(), "Pro Monat bei 1'750 km/Monat");
+  assert.ok((await transferToggle.isEnabled()) && (await copyButton.isEnabled()), "transfer and copy enabled");
+  assert.equal(norm(await field("Kilometerstand").inputValue()), "48'500", "inputs kept through the re-render");
+  assert.equal(await view.locator(".est-checklist").count(), 0, "complete listing: nothing to check");
+  const at1750 = await estimateRows(view);
+  assert.deepEqual(at1750.map((row) => row.term), [3, 6, 12, 24, 36]);
+  for (const row of at1750) assert.ok(row.dealer > 0 && row.price > row.dealer, `${row.term} Mte: customer price ${row.price} above dealer ${row.dealer}`);
+  assert.match(norm(await view.locator(".est-ins").textContent()), /^Versicherung \(geschätzt\): ca\. CHF [\d']+ \/ Mt\. – im Kundenpreis enthalten\.$/);
+  assert.ok(norm(await view.locator("#est-foot").textContent()).endsWith(`Werte: Testwerte (erfunden) · importiert ${todayCh()}.`), "foot names the calculation");
+
+  // 4. The breakdown of the selected term adds up; another term switches it.
+  assert.equal(await view.locator("#est-bd-title").textContent(), "Aufschlüsselung 12 Monate", "12 months selected by default");
+  await checkBreakdown(view, "12 Mte");
+  await view.getByRole("button", { name: "24 Mte" }).click();
+  assert.equal(await view.locator("#est-bd-title").textContent(), "Aufschlüsselung 24 Monate");
+  assert.equal(await view.locator("#est-row-24").getAttribute("aria-pressed"), "true");
+  const proposal = await checkBreakdown(view, "24 Mte");
+
+  // 5. Another km package: more km, higher prices. Back to 1'750.
+  await view.locator("#est-km-2500").click();
+  assert.equal(await caption(), "Pro Monat bei 2'500 km/Monat");
+  const at2500 = await estimateRows(view);
+  for (const row of at2500) assert.ok(row.price > at1750.find((r) => r.term === row.term).price, `${row.term} Mte: 2'500 km cost more than 1'750 km`);
+  await view.locator("#est-km-1750").click();
+  assert.deepEqual((await estimateRows(view)).map((row) => row.price), at1750.map((row) => row.price));
+  const shownAt = { 1750: at1750, 2500: at2500 };
+
+  // 6. Transfer into a new offer with a second km package: the grid holds the prices shown.
+  await transferToggle.click();
+  assert.ok(await panel.isVisible(), "transfer panel");
+  assert.equal(await transferToggle.getAttribute("aria-expanded"), "true");
+  assert.equal(await panel.locator("#est-tr-1750").getAttribute("aria-pressed"), "true", "km chosen above is preselected");
+  assert.equal(await panel.locator("#est-tr-2500").getAttribute("aria-pressed"), "false");
+  await panel.locator("#est-tr-2500").click();
+  assert.equal(await panel.locator("#est-tr-2500").getAttribute("aria-pressed"), "true");
+  await panel.getByRole("button", { name: "Neue Offerte" }).click();
+  await expectToast(page, "Offerte erstellt – Kunde ergänzen, Preise prüfen.");
+  await assertEstimateLeft(page, "after «Neue Offerte»");
+  assert.equal(await page.locator(".type-chip").textContent(), "Offerte");
+  const cards = page.locator("#sec-vehicles .card");
+  assert.equal(await cards.count(), 1, "the car replaces the empty starter vehicle");
+  assert.equal(await cards.first().locator(".card-title").textContent(), LISTING_TITLE);
+  const grid = await priceGridOf(cards.first());
+  assert.deepEqual(grid.kms, [1750, 2500], "km columns");
+  assert.deepEqual(grid.rows.map((row) => row.term), [3, 6, 12, 24, 36], "one row per term");
+  for (const row of grid.rows) {
+    const expected = grid.kms.map((km) => shownAt[km].find((r) => r.term === row.term).price);
+    assert.deepEqual(row.prices, expected, `${row.term} Mte: grid = customer prices shown`);
+    assert.equal(row.insurance, "", `${row.term} Mte: insurance is in the price, no surcharge`);
+  }
+  await settle(page);
+  assert.equal(await page.locator("#drafts-count").textContent(), "2", "new offer in the drafts");
+  assert.equal(await pageCount(page), 4, "offer preview paginated");
+  const text = await previewText(page);
+  for (const expected of [LISTING_TITLE, "2022 - Diesel - Automatik", `${grouped(at1750[2].price)} CHF`, `${grouped(at2500[2].price)} CHF`]) {
+    assert.ok(text.includes(expected), `offer preview contains «${expected}»`);
+  }
+
+  // 7. Back in the Preisschätzung the car is still there. The dealer asks for more on 24 months.
+  await estButton.click();
+  assert.equal(await field("Bezeichnung").inputValue(), LISTING_TITLE, "vehicle kept");
+  assert.equal(await view.locator("#est-bd-title").textContent(), "Aufschlüsselung 24 Monate", "selected term kept");
+  const dealerInput = view.getByLabel("Händler verlangt (CHF inkl. MwSt)");
+  assert.equal(norm(await dealerInput.getAttribute("placeholder")), `Vorschlag ${grouped(proposal.dIncl)}`);
+  const wish = proposal.dIncl + 60;
+  await dealerInput.fill(String(wish));
+  await dealerInput.press("Enter");
+  assert.match(norm(await view.locator(".est-adjust").textContent()), /^Händlervergütung \+\d+(\.\d)? % angepasst ✕$/, "adjustment chip");
+  const adjusted = await estimateRows(view);
+  assert.equal(adjusted.find((row) => row.term === 24).dealer, wish, "dealer compensation of the chosen row = the wish");
+  for (const row of adjusted) {
+    const before = at1750.find((r) => r.term === row.term);
+    assert.ok(row.dealer > before.dealer && row.price > before.price, `${row.term} Mte: the wish raises every term`);
+  }
+  const withWish = await checkBreakdown(view, "24 Mte with the dealer wish");
+  assert.equal(withWish.dIncl, wish);
+  assert.ok(withWish.dealerRows.some(([text]) => text.startsWith("Anpassung")), "adjustment line in the breakdown");
+  await view.locator("#est-result").evaluate((el) => el.scrollTo(0, 0));
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await hideToast(page);
+  await shot(page, "08-estimate");
+  await view.locator("#est-breakdown").screenshot({ path: path.join(screenshotDir, "09-estimate-breakdown.png") });
+
+  // 8. Dealer proposal. The clipboard is blocked here, so the text is shown to select. It lists the
+  //    dealer compensation only (no customer price, margin or insurance).
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () => Promise.reject(new Error("blocked"));
+  });
+  await copyButton.click();
+  await expectToast(page, "Kopieren ging nicht – Text unten markieren.");
+  const lines = norm(await view.locator("#est-copy-text").inputValue()).split("\n");
+  assert.equal(lines[0], `${LISTING_TITLE}, EZ 03.2022, 48'500 km`);
+  assert.equal(lines[1], "Vorschlag Händlervergütung pro Monat bei 1'750 km/Monat:");
+  const listed = lines.slice(2).map((line) => {
+    const m = line.match(/^(\d+) Monate: CHF ([\d'.]+) inkl\. MwSt \(([\d'.]+) exkl\.\)$/);
+    assert.ok(m, `dealer proposal line «${line}»`);
+    return { term: Number(m[1]), dealer: amount(m[2]) };
+  });
+  assert.deepEqual(listed, adjusted.map(({ term, dealer }) => ({ term, dealer })), "proposal = dealer compensation shown");
+  assert.ok(!/Kundenpreis|Versicherung|Marge/.test(lines.join("\n")), "no customer price, insurance or margin for the dealer");
+
+  // 9. Add the car (with the wish) to the open offer: the chosen km has the prices shown, the other
+  //    km package carries the same dealer adjustment.
+  await transferToggle.click();
+  assert.equal(await panel.locator("#est-tr-2500").getAttribute("aria-pressed"), "true", "km packages of the last transfer kept");
+  assert.ok((await panel.textContent()).includes("Offen: Offerte (ohne Kunde)"), "names the open offer");
+  await panel.getByRole("button", { name: "Zur offenen Offerte hinzufügen" }).click();
+  await expectToast(page, "Fahrzeug zur Offerte hinzugefügt – Preise prüfen.");
+  await assertEstimateLeft(page, "after «Zur offenen Offerte hinzufügen»");
+  assert.equal(await cards.count(), 2, "added next to the first car");
+  const grid2 = await priceGridOf(cards.nth(1));
+  assert.deepEqual(grid2.kms, [1750, 2500]);
+  for (const row of grid2.rows) {
+    assert.equal(row.prices[0], adjusted.find((r) => r.term === row.term).price, `${row.term} Mte: grid = price shown with the wish`);
+    assert.ok(row.prices[1] > grid.rows.find((r) => r.term === row.term).prices[1], `${row.term} Mte @ 2'500 km: the wish applies to every km package`);
+    assert.equal(row.insurance, "");
+  }
+  await settle(page);
+  assert.equal(await page.locator("#drafts-count").textContent(), "2", "added to the open offer, no new draft");
+
+  // 10. "← Zurück zu …" leaves the page the same way.
+  await estButton.click();
+  await view.locator("#est-back").click();
+  await assertEstimateLeft(page, "back button");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "estimate-button", "focus back on the header button");
+
+  // 11. Bookmarklet hand-over: #preis=… in a new tab opens the Preisschätzung, already filled.
+  await collectCsp(page);
+  await page.goto("about:blank");
+  await page.goto(`${url}#preis=${HASH_PAYLOAD}`);
+  await page.waitForSelector("body[data-ready]");
+  await expectToast(page, "Inserat übernommen – kurz prüfen.");
+  assert.ok(await view.isVisible(), "hash import opens the Preisschätzung");
+  assert.equal(await page.evaluate(() => location.hash), "", "listing data removed from the address bar");
+  assert.equal(await page.evaluate(() => localStorage.getItem("carify.offerten.bookmarklet")), "1");
+  assert.equal(await field("Bezeichnung").inputValue(), HASH_TITLE);
+  assert.equal(norm(await field("Preis im Inserat (CHF, inkl. MwSt)").inputValue()), "31'900");
+  assert.equal(await field("Erstzulassung").inputValue(), "06.2021");
+  assert.equal(norm(await field("Kilometerstand").inputValue()), "52'000");
+  assert.equal(await field("Leistung (PS)").inputValue(), "204");
+  assert.equal(await field("Treibstoff").inputValue(), "diesel");
+  assert.equal(await field("Getriebe").inputValue(), "automatic");
+  assert.equal(norm(await field("Neupreis / Katalogpreis (CHF)").inputValue()), "61'200");
+  assert.equal(await field("Link zum Inserat").inputValue(), HASH_LISTING.url);
+  assert.ok(norm(await view.locator("#est-paste-status").textContent()).startsWith("✓ Gefunden: Bezeichnung, Preis, Erstzulassung, km, PS, Treibstoff, Getriebe, Neupreis"));
+  assert.equal(await view.locator(".est-adjust").count(), 0, "a new car starts without the old dealer wish");
+  assert.equal(await view.locator("#est-bd-title").textContent(), "Aufschlüsselung 24 Monate", "subscription options kept");
+  assert.equal(await caption(), "Pro Monat bei 1'750 km/Monat");
+  // On http the guide has no draggable button and says why.
+  const guide = view.locator(".est-bookmarklet-box");
+  assert.equal(await guide.locator("summary").textContent(), "✓ Lesezeichen-Knopf eingerichtet · Anleitung");
+  await guide.locator("summary").click();
+  assert.equal(await guide.locator(".est-https-hint").textContent(), "Der Knopf funktioniert nur mit der Online-Version der App (https).");
+  assert.equal(await guide.locator("a.est-bookmarklet").count(), 0);
+  // Unreadable or outdated data changes nothing.
+  await page.evaluate(() => {
+    location.hash = "#preis=kaputt";
+  });
+  await expectToast(page, "Inserat-Daten konnten nicht gelesen werden.");
+  await page.evaluate((hash) => {
+    location.hash = hash;
+  }, `#preis=${Listing.encodePayload({ v: 2, title: "Muster" })}`);
+  await expectToast(page, "Bitte Lesezeichen-Knopf neu einrichten.");
+  assert.equal(await page.evaluate(() => location.hash), "");
+  assert.equal(await field("Bezeichnung").inputValue(), HASH_TITLE, "vehicle unchanged");
+
+  // 12. Settings: the calculation tab shows the imported file; a bad value is not stored.
+  await page.click("#settings-button");
+  await page.locator("#settings-tabs button", { hasText: "Preisschätzung" }).click();
+  const status = norm(await page.locator("#settings-body .est-set-status").innerText());
+  assert.ok(status.includes("Aktiv: Testwerte (erfunden)") && status.includes(`importiert am ${todayCh()}`), `pricing status «${status}»`);
+  const interest = page.locator("#settings-body").getByLabel("Zins % p.a.");
+  assert.equal(await interest.inputValue(), "4.2");
+  await interest.fill("70");
+  assert.ok(await interest.evaluate((input) => input.classList.contains("is-invalid")), "70 % interest is marked");
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("carify.offerten.settings")).pricing.interestPct), 4.2, "and not stored");
+  await interest.press("Tab");
+  assert.equal(await interest.inputValue(), "4.2", "stored value back after leaving the field");
+  await page.locator("#settings-dialog .dialog-head button").click();
+  await page.waitForTimeout(200);
+  assert.equal(await field("Bezeichnung").inputValue(), HASH_TITLE, "Preisschätzung still open after the settings");
+
+  // 13. Online (https) the guide offers the draggable button. A click only explains it: running the
+  //     javascript: link here would break the CSP.
+  await collectCsp(page);
+  await context.route("https://offerten.test/**", async (route) => {
+    const target = new URL(route.request().url());
+    await route.fulfill({ response: await route.fetch({ url: new URL(target.pathname + target.search, url).href }) });
+  });
+  await page.goto("https://offerten.test/");
+  await page.waitForSelector("body[data-ready]");
+  await estButton.click();
+  await guide.locator("summary").click();
+  const knob = guide.locator("a.est-bookmarklet");
+  assert.ok(await knob.isVisible(), "draggable bookmarklet button on https");
+  const href = await knob.getAttribute("href");
+  assert.ok(href.startsWith("javascript:") && decodeURIComponent(href).endsWith('("https://offerten.test/")'), "bookmarklet opens this app");
+  await knob.click();
+  await expectToast(page, "Nicht anklicken – in die Lesezeichenleiste ziehen.");
+  await knob.press("Enter");
+  await page.waitForTimeout(200);
+  assert.equal(page.url(), "https://offerten.test/", "the page stays");
+  assert.deepEqual(await page.evaluate(() => window.__cspViolations), [], "bookmarklet click: no CSP violation");
+
+  await collectCsp(page);
+  await context.close();
+  assert.deepEqual(problems.csp.slice(seen.csp), [], "Preisschätzung: no CSP violations");
+  assert.deepEqual(problems.console.slice(seen.console), [], "Preisschätzung: no console errors");
+}
+
+// Preisschätzung on a phone (390px): icon in the header, one column, no sideways scrolling.
+async function estimateMobileFlow(browser, url) {
+  const seen = { console: problems.console.length, csp: problems.csp.length };
+  const { context, page } = await newPage(browser, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  await page.goto(url);
+  await page.waitForSelector("body[data-ready]");
+  await pickFile(page, page.locator("#banner-import"), SETTINGS_FIXTURE);
+  await page.waitForSelector("#setup-banner", { state: "hidden" });
+
+  // Header: the Preisschätzung button is an icon, nothing sticks out.
+  const estButton = page.locator("#estimate-button");
+  assert.equal(await estButton.getAttribute("aria-label"), "Preisschätzung");
+  const button = await estButton.boundingBox();
+  assert.ok(button.width <= 44, `icon-only header button on phones (w=${button.width})`);
+  await assertHeaderFits(page, "header at 390px");
+
+  await estButton.click();
+  const view = page.locator("#estimate-view");
+  const field = (label) => view.getByLabel(label, { exact: true });
+  assert.ok(await view.isVisible(), "Preisschätzung shown");
+  assert.ok(await page.locator(".view-tabs").isHidden(), "edit/preview tabs hidden");
+  await assertNoHorizontalScroll(page, "mobile Preisschätzung");
+  assert.ok(await view.locator(".est-bookmarklet-box").isHidden(), "no bookmarklet guide on phones");
+  assert.ok(await view.getByText("Am Handy: Link einfügen und Felder ausfüllen.").isVisible(), "phone hint");
+  await pickFile(page, view.getByRole("button", { name: "Werte importieren" }), PRICING_FIXTURE);
+  await expectToast(page, "Kalkulation «Testwerte (erfunden)» übernommen (40 Werte) ✓");
+
+  // Paste the link (an http link is refused), then type the rest.
+  const pasteBox = view.getByLabel("Inserat einfügen");
+  await pasteBox.fill(MOBILE_LINK.replace("https:", "http:"));
+  await view.getByRole("button", { name: "Übernehmen", exact: true }).click();
+  assert.equal(norm(await view.locator("#est-paste-status").textContent()), "Bitte einen https-Link einfügen.");
+  await pasteBox.evaluate((area, link) => {
+    area.value = link;
+    area.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true }));
+  }, MOBILE_LINK);
+  await page.waitForFunction(() => document.querySelector("#est-paste-status").textContent.startsWith("✓ Link gespeichert."));
+  assert.ok(await view.getByRole("button", { name: "Inserat öffnen ↗" }).isVisible(), "button to open the listing");
+  assert.equal(await field("Bezeichnung").inputValue(), `${MOBILE_HINT.make} ${MOBILE_HINT.model}`, "name from the link");
+  assert.equal(await field("Link zum Inserat").inputValue(), MOBILE_LINK);
+  await field("Preis im Inserat (CHF, inkl. MwSt)").fill("24'500");
+  await field("Erstzulassung").fill("09.2020");
+  await field("Kilometerstand").fill("88'000 km");
+  await field("Leistung (PS)").fill("110 kW");
+  await field("Treibstoff").selectOption("electric");
+  await settle(page);
+  assert.equal(await view.locator("#est-notes-ps").textContent(), "= 150 PS", "kW read as PS");
+  assert.match(norm(await field("Neupreis / Katalogpreis (CHF)").getAttribute("placeholder")), /^≈ [\d']+ \(geschätzt\)$/, "estimated new price as placeholder");
+  assert.match(norm(await view.locator(".est-readback").textContent()),
+    /^Occasion · EZ 09\.2020 \(\d+\.\d J\.\) · 88'000 km · 150 PS · Elektro · CHF 24'500 · Neupreis ≈ [\d']+ \(geschätzt\)$/);
+  const rows = await estimateRows(view);
+  assert.deepEqual(rows.map((row) => row.term), [3, 6, 12, 24, 36]);
+  for (const row of rows) assert.ok(row.dealer > 0 && row.price > row.dealer, `${row.term} Mte: prices`);
+  await assertNoHorizontalScroll(page, "mobile Preisschätzung filled");
+
+  // "Leeren" asks first, then starts over.
+  const confirmDialog = page.waitForEvent("dialog");
+  await view.getByRole("button", { name: "Leeren", exact: true }).click();
+  assert.equal((await confirmDialog).message(), "Fahrzeug und Eingaben leeren?");
+  assert.equal(await field("Bezeichnung").inputValue(), "");
+  assert.equal(await field("Preis im Inserat (CHF, inkl. MwSt)").inputValue(), "");
+  assert.ok(await view.locator(".est-empty").isVisible(), "empty state again");
+
+  // Bookmarklet hand-over on a phone: the result is scrolled into view.
+  await collectCsp(page);
+  await page.goto("about:blank");
+  await page.goto(`${url}#preis=${HASH_PAYLOAD}`);
+  await page.waitForSelector("body[data-ready]");
+  await expectToast(page, "Inserat übernommen – kurz prüfen.");
+  assert.equal(await field("Bezeichnung").inputValue(), HASH_TITLE);
+  const result = await page.evaluate(() => ({ y: window.scrollY, top: document.querySelector("#est-result").getBoundingClientRect().top }));
+  assert.ok(result.y > 0 && result.top >= 0 && result.top < 120, `phones scroll to the result (${JSON.stringify(result)})`);
+  await assertNoHorizontalScroll(page, "mobile Preisschätzung after the hash import");
+  const table = await view.locator(".est-table-wrap").evaluate((el) => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }));
+  assert.ok(table.scrollWidth <= table.clientWidth, `table fits the phone (${table.scrollWidth} > ${table.clientWidth})`);
+  await hideToast(page);
+  await shot(page, "10-estimate-mobile");
+
+  // Back to the offer: tabs and the paginated preview return.
+  await view.locator("#est-back").click();
+  await assertEstimateLeft(page, "mobile back");
+  assert.ok(await page.locator(".view-tabs").isVisible(), "edit/preview tabs back");
+  await assertNoHorizontalScroll(page, "mobile editor after the Preisschätzung");
+  await settle(page);
+  assert.equal(await pageCount(page), 4, "preview paginated again");
+  await page.click("#tab-preview");
+  await page.waitForTimeout(200);
+  assert.ok(await page.locator("#doc-root .doc-page").first().isVisible(), "preview shown");
+
+  // Smaller phones (iPhone SE/mini 375px, many Android phones 360px, 320px): header and table still fit.
+  await estButton.click();
+  for (const width of [375, 360, 320]) {
+    await page.setViewportSize({ width, height: 740 });
+    await page.waitForTimeout(100);
+    await assertHeaderFits(page, `header at ${width}px`);
+    await assertNoHorizontalScroll(page, `Preisschätzung at ${width}px`);
+    const fit = await view.locator(".est-table-wrap").evaluate((el) => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }));
+    assert.ok(fit.scrollWidth <= fit.clientWidth, `table fits at ${width}px (${fit.scrollWidth} > ${fit.clientWidth})`);
+  }
+
+  await collectCsp(page);
+  await context.close();
+  assert.deepEqual(problems.csp.slice(seen.csp), [], "mobile Preisschätzung: no CSP violations");
+  assert.deepEqual(problems.console.slice(seen.console), [], "mobile Preisschätzung: no console errors");
+}
+
 // --------------------------------------------------------------------------- main
 
 await mkdir(screenshotDir, { recursive: true });
@@ -383,6 +928,8 @@ const browser = await launch(chromium);
 try {
   await desktopFlow(browser, server.url);
   await mobileFlow(browser, server.url);
+  await estimateFlow(browser, server.url);
+  await estimateMobileFlow(browser, server.url);
   assert.deepEqual(problems.csp, [], "no CSP violations");
   assert.deepEqual(problems.console, [], "no console errors");
   console.log(`e2e ok – screenshots and PDFs in ${screenshotDir}`);

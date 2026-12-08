@@ -14,8 +14,10 @@
   <link rel="stylesheet" href="document.css">
   <link rel="stylesheet" href="styles.css">
   <script src="lib/format.js" defer></script>
+  <script src="lib/pricing.js" defer></script>
   <script src="lib/defaults.js" defer></script>
   <script src="lib/model.js" defer></script>
+  <script src="lib/listing.js" defer></script>
   <script src="lib/render.js" defer></script>
   <script src="app.js" defer></script>
 </head>
@@ -29,6 +31,10 @@
     </div>
     <div class="app-actions">
       <span class="save-state" id="save-state" role="status" aria-live="polite"></span>
+      <button type="button" class="btn est-nav" id="estimate-button" aria-pressed="false" aria-label="Preisschätzung" title="Preisschätzung">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M8.5 7h7v3h-7z"/><path d="M8.5 13.5h.01M12 13.5h.01M15.5 13.5h.01M8.5 17h.01M12 17h.01M15.5 17h.01"/></svg>
+        <span class="btn-label">Preisschätzung</span>
+      </button>
       <div class="menu" id="new-menu">
         <button type="button" class="btn btn-primary" id="new-button" aria-haspopup="true" aria-expanded="false" aria-controls="new-menu-list">
           <span aria-hidden="true">＋</span> Neu
@@ -87,6 +93,8 @@
       </div>
     </section>
   </main>
+
+  <main class="estimate-view" id="estimate-view" hidden aria-labelledby="est-title"></main>
 
   <!-- Dialogs -->
   <dialog class="dialog" id="drafts-dialog" aria-labelledby="drafts-title">
