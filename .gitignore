@@ -1,0 +1,16 @@
+# Private files of the CARIFY apps – never commit them: this repository is public.
+# Patterns without "/" apply in every folder. "*" in place of the umlaut covers ae, ä and its
+# decomposed form; [xX] covers the usual letter cases, also of the file extension.
+
+# Calculation of the Preisschätzung (margins, cost rates, insurance, depreciation)
+[Cc]arify-[Pp]reissch*tzung*.[jJ][sS][oO][nN]
+CARIFY-PREISSCH*TZUNG*.[jJ][sS][oO][nN]
+
+# Settings (company data), design packages, drafts backups (customer data)
+[Cc]arify-[Ee]instellungen*.[jJ][sS][oO][nN]
+CARIFY-EINSTELLUNGEN*.[jJ][sS][oO][nN]
+[Cc]arify-[Dd]esign*.[jJ][sS][oO][nN]
+CARIFY-DESIGN*.[jJ][sS][oO][nN]
+[Cc]arify-[Ee]ntw*rfe*.[jJ][sS][oO][nN]
+CARIFY-ENTW*RFE*.[jJ][sS][oO][nN]
+*.local.json

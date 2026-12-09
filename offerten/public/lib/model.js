@@ -6,12 +6,14 @@
 globalThis.CarifyModel = (function () {
   const F = globalThis.CarifyFormat;
   const D = globalThis.CarifyDefaults;
+  const P = globalThis.CarifyPricing;
 
   const TYPES = ["offer", "contract"];
   // new = Auto-Abo Vertrag, adjustment = re-issued contract with changed terms,
   // takeover = "Vertragsanpassung": a company takes over existing subscriptions.
   const CONTRACT_KINDS = ["new", "adjustment", "takeover"];
-  const LANGS = ["de", "fr", "en"];
+  // Document languages, in the order of the language switch (Deutsch, Français, Italiano, English).
+  const LANGS = ["de", "fr", "it", "en"];
   const VAT_MODES = ["excl", "incl", "both"];
   const INSURANCE_DISPLAY = ["none", "column", "note"];
   // Abo-Typ per price row / contract vehicle: fixed term or flexible
@@ -74,7 +76,10 @@ globalThis.CarifyModel = (function () {
     }
     mergeInto(base, imported, "");
     base.schema = D.SCHEMA;
-    if (!LANGS.every((l) => isObj(base.texts[l]))) base.texts = D.settings().texts;
+    // A language the file does not have (e.g. Italian in a file with de/fr/en only) keeps the
+    // built-in texts; the texts of the other languages stay as imported.
+    const builtInTexts = D.settings().texts;
+    for (const l of LANGS) if (!isObj(base.texts[l])) base.texts[l] = builtInTexts[l];
     base.team = (Array.isArray(base.team) ? base.team : []).filter(isObj).map((m) => ({
       id: str(m.id) || uid("team"),
       name: str(m.name),
@@ -88,6 +93,10 @@ globalThis.CarifyModel = (function () {
     b.referenceLogos = b.referenceLogos.filter((x) => typeof x === "string");
     b.references = b.references.filter((x) => typeof x === "string");
     b.badges = b.badges.filter(isObj).map((x) => ({ type: str(x.type), label: str(x.label), value: str(x.value), image: str(x.image) }));
+    // Preisschätzung: the merge copied lists (margins, terms, km options) whole and let null or
+    // out-of-range numbers through. normalizeParams keeps every valid value (and example, label,
+    // importedAt) and puts the example value back for the rest. It never throws.
+    base.pricing = P.normalizeParams(base.pricing);
     return base;
   }
 
@@ -108,6 +117,30 @@ globalThis.CarifyModel = (function () {
 
   function designPackage(settings) {
     return { schema: DESIGN_SCHEMA, label: settings.label || "", branding: clone(settings.branding) };
+  }
+
+  // The Preisschätzung calculation (margins, cost rates, insurance) is a file of its own, schema
+  // "carify-preisschaetzung/1". It replaces settings.pricing only and is checked strictly: a file
+  // with unknown, missing or out-of-range values is refused as a whole, nothing is corrected silently.
+  function isPricingPackage(data) {
+    return isObj(data) && typeof data.schema === "string" && data.schema.startsWith("carify-preisschaetzung/");
+  }
+
+  // -> { ok, settings, count, error }. ok: a copy of the settings with the new calculation, stamped
+  // with todayIso ("" unless it is a real "YYYY-MM-DD"), count = values read, error "". Not ok: the
+  // same settings object, count 0 and the reason from CarifyPricing.parsePackage. Inputs never change.
+  function mergePricing(settings, pkg, todayIso) {
+    const parsed = P.parsePackage(pkg);
+    if (!parsed.ok) return { ok: false, settings, count: 0, error: parsed.error };
+    const next = clone(settings);
+    // Checked like on every load, so the stored calculation comes back unchanged.
+    next.pricing = P.normalizeParams({ ...parsed.params, importedAt: todayIso });
+    return { ok: true, settings: next, count: parsed.count, error: "" };
+  }
+
+  // Export file of the calculation: no example flag, no import date (see CarifyPricing.toPackage).
+  function pricingPackage(settings) {
+    return P.toPackage(settings?.pricing);
   }
 
   // Texts for a language, falling back to German and then to the built-in defaults for keys
@@ -455,13 +488,19 @@ globalThis.CarifyModel = (function () {
     return F.isNum(price) ? ceilChf(price * (1 + rate / 100)) : null;
   }
 
-  // Back from incl to excl: the whole amount that gives this incl amount (so 691 → 747 → 691),
-  // otherwise exact to the cent (amounts typed in incl. VAT).
+  // Back from incl to excl, so that vatIncl gives the incl amount again: the largest whole franc that
+  // gives it (691 → 747 → 691); if no whole franc does (vatIncl skips some amounts: 654 at 8.1 %), the
+  // largest cent amount that does (604.99 → 654, where 605 would give 655); for an amount with cents,
+  // which vatIncl never gives (typed in incl. VAT), the exact quotient to the cent. The same rule as the
+  // dealer wish in CarifyPricing (vatExclOf). Only these candidates can qualify: one step higher
+  // overshoots by more than round2 absorbs, and the floating-point floor is off by at most one step.
   function vatExcl(price, rate) {
     if (!F.isNum(price)) return null;
     const exact = price / (1 + rate / 100);
     const whole = Math.floor(exact + 1e-9);
-    for (const n of [whole, whole + 1]) if (vatIncl(n, rate) === price) return n;
+    for (const n of [whole + 1, whole]) if (vatIncl(n, rate) === price) return n;
+    const cents = Math.floor(exact * 100);
+    for (const c of [cents + 1, cents, cents - 1]) if (vatIncl(c / 100, rate) === price) return c / 100;
     return round2(exact);
   }
 
@@ -701,16 +740,24 @@ globalThis.CarifyModel = (function () {
   // Names, e-mail, validation
   // ---------------------------------------------------------------------------
 
+  // Words of the PDF file name. French and English documents keep the naming used so far;
+  // Italian documents get Italian names ("Offerta Nachname (Firma)", "CARIFY Contratto - Firma").
+  const FILE_WORDS = {
+    de: { offer: "Offerte", contract: "CARIFY Vertrag", adjustment: "Anpassung", takeover: "CARIFY Vertragsanpassung", other: "CARIFY Dokument" },
+    it: { offer: "Offerta", contract: "CARIFY Contratto", adjustment: "Modifica", takeover: "CARIFY Modifica del contratto", other: "CARIFY Documento" },
+  };
+
   // Same naming as before: "Offerte Nachname (Firma)", "CARIFY Vertrag - Firma".
   function fileName(doc, settings) {
+    const w = FILE_WORDS[doc.lang] || FILE_WORDS.de;
     const firma = doc.customer.company.trim();
     const nachname = doc.contact.lastName.trim();
     let name;
-    if (doc.type === "offer") name = ["Offerte", nachname, firma ? `(${firma})` : ""].filter(Boolean).join(" ");
-    else if (doc.contract.kind === "takeover") name = ["CARIFY Vertragsanpassung", firma].filter(Boolean).join(" - ");
-    else name = ["CARIFY Vertrag", firma, doc.contract.kind === "adjustment" ? "Anpassung" : ""].filter(Boolean).join(" - ");
+    if (doc.type === "offer") name = [w.offer, nachname, firma ? `(${firma})` : ""].filter(Boolean).join(" ");
+    else if (doc.contract.kind === "takeover") name = [w.takeover, firma].filter(Boolean).join(" - ");
+    else name = [w.contract, firma, doc.contract.kind === "adjustment" ? w.adjustment : ""].filter(Boolean).join(" - ");
     if (!firma && !nachname) name += ` ${F.date(doc.date)}`;
-    return F.fileSafe(name) || "CARIFY Dokument";
+    return F.fileSafe(name) || w.other;
   }
 
   // template: "send" (offer or contract) or "followup" (offers only)
@@ -788,6 +835,9 @@ globalThis.CarifyModel = (function () {
     isDesignPackage,
     mergeDesign,
     designPackage,
+    isPricingPackage,
+    mergePricing,
+    pricingPackage,
     texts,
     newDocument,
     newVehicle,

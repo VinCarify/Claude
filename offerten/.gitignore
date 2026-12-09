@@ -7,4 +7,6 @@ carify-einstellungen*.json
 carify-design*.json
 # Entwürfe-Backups enthalten Kundendaten
 carify-entwuerfe*.json
+# Kalkulation der Preisschätzung (Margen, Versicherung, Wertverlust) – nur intern
+carify-preisschaetzung*.json
 *.pdf

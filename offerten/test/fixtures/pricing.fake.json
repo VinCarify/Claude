@@ -1,0 +1,30 @@
+{
+  "schema": "carify-preisschaetzung/1",
+  "label": "Testwerte (erfunden)",
+  "paymentFeePct": 2.7,
+  "margins": [
+    { "term": 1, "pct": 31 },
+    { "term": 3, "pct": 29 },
+    { "term": 6, "pct": 23 },
+    { "term": 12, "pct": 19 },
+    { "term": 18, "pct": 17 },
+    { "term": 24, "pct": 16 },
+    { "term": 36, "pct": 14 },
+    { "term": 48, "pct": 14 }
+  ],
+  "cheapBonus": { "belowChf": 30000, "addPct": 2, "basis": "price" },
+  "depreciation": { "base": -0.2, "year1": -0.1, "year2": -0.1, "later": -0.06, "kmFactor": -0.25, "kmScale": 40000, "evPerYear": -0.03, "evBase": 0 },
+  "interestPct": 4.2,
+  "maintenance": { "monthly": 41, "perKmRp": 2.2, "perKmRpPer10k": 0.3 },
+  "taxes": { "yearly": 333, "perPs": 0.33 },
+  "oneTime": { "registration": 111, "handover": 222 },
+  "dealerMarkupPct": 1,
+  "insurance": { "yearly": 1111, "pctOfNewPrice": 1.11 },
+  "depreciationCoveragePct": 90,
+  "kmPerYearTypical": 14000,
+  "newPriceEstimate": { "maxAge": 7, "maxKm": 140000, "maxFactor": 3.5 },
+  "kmOptions": [500, 750, 1000, 1250, 1500, 1750, 2000, 2500, 3000, 3500, 4000, 5000],
+  "defaultKm": 1750,
+  "terms": [1, 3, 6, 12, 18, 24, 36, 48],
+  "roundTo": 1
+}

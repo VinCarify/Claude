@@ -37,6 +37,18 @@ test("French formatting groups with a non-breaking space", () => {
   assert.match(F.chf(1230, "fr"), /^CHF\u00a01\u00a0230$/);
 });
 
+test("Italian formatting (it-CH): Swiss grouping, decimal point, Italian month names", () => {
+  assert.equal(F.chf(1230, "it"), `CHF${NB}1’230`);
+  assert.equal(F.chfAfter(1048, "it"), `1’048${NB}CHF`);
+  assert.equal(F.chf2(0.47, "it"), `CHF${NB}0.47`);
+  assert.equal(F.chf(99.5, "it"), `CHF${NB}99.50`);
+  assert.equal(F.number(2500, "it"), "2’500");
+  assert.equal(F.decimal(8.1, "it"), "8.1");
+  assert.equal(F.monthYear("2026-12-09", "it"), "dicembre 2026");
+  assert.equal(F.monthYear("2027-03", "it"), "marzo 2027");
+  assert.equal(F.date("2026-12-09"), "09.12.2026");
+});
+
 test("decimal trims trailing zeros", () => {
   assert.equal(F.decimal(8.1), "8.1");
   assert.equal(F.decimal(8), "8");
