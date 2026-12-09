@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
 import vm from "node:vm";
 import { loadLib } from "./load.mjs";
 
@@ -9,8 +10,21 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
 const NBSP = String.fromCharCode(0xa0);
 const NARROW = String.fromCharCode(0x202f);
 
+// Milliseconds of the fastest of up to three runs of fn (another run only while over the limit): one run
+// can be held up by garbage collection or by the other test files running at the same time, but input
+// that takes the parser more than linear time is slow every time.
+function fastest(fn, limit) {
+  let best = Infinity;
+  for (let i = 0; i < 3 && best >= limit; i += 1) {
+    const started = performance.now();
+    fn();
+    best = Math.min(best, performance.now() - started);
+  }
+  return best;
+}
+
 // Invented listings only – never copy real ads, prices or dealer names into tests.
-const TRUNCATED = { code: "textTruncated", field: "", level: "info", text: "Text sehr lang – nur der Anfang wurde gelesen." };
+const TRUNCATED ={ code: "textTruncated", field: "", level: "info", text: "Text sehr lang – nur der Anfang wurde gelesen." };
 const EMPTY = { title: "", make: "", model: "", isNew: null, firstReg: "", km: null, ps: null, fuel: "", gearbox: "", price: null, priceVatExcl: false, newPrice: null, url: "" };
 const vehicle = (fields) => ({ ...EMPTY, ...fields });
 
@@ -480,13 +494,13 @@ test("fromPayload handles hostile payloads", () => {
     ld: [deep, ...Array.from({ length: 1000 }, hostileCar)],
     text: "z".repeat(1000000),
   };
-  const started = performance.now();
-  const r = L.fromPayload(hostile);
-  assert.ok(performance.now() - started < 500);
+  let r = null;
+  assert.ok(fastest(() => (r = L.fromPayload(hostile)), 500) < 500);
   assert.equal(r.vehicle.url, "");
   assert.ok(r.vehicle.title.length <= 120);
   assert.equal(r.vehicle.price, null);
-  assert.equal(r.vehicle.km, null);
+  // changed with PARSE-14: a mileage given as text ("12 km") is read; it used to give null
+  assert.equal(r.vehicle.km, 12);
   assert.equal(r.vehicle.ps, null);
   assert.deepEqual(plain(r.warnings), [TRUNCATED]);
   const proto = L.fromPayload(JSON.parse('{"v":1,"__proto__":{"polluted":1},"ld":[{"@type":"Car","__proto__":{"name":"x"},"name":"Opel Test"}]}'));
@@ -501,11 +515,13 @@ test("fromPayload handles hostile payloads", () => {
   assert.equal(L.fromPayload(throwing), null);
 });
 
-// Fake browser globals for running the bookmarklet code in a node vm.
-function fakeBrowser({ scripts = [], body = "", title = "", href = "", popup = true, encoder = true, failQuery = false } = {}) {
+// Fake browser globals for running the bookmarklet code in a node vm. `answer` is what confirm() returns.
+function fakeBrowser({ scripts = [], body = "", title = "", href = "", popup = true, encoder = true, failQuery = false, answer = true } = {}) {
+  const u = URL.canParse(href) ? new URL(href) : null;
   const env = {
     opened: [],
     alerts: [],
+    confirms: [],
     document: {
       querySelectorAll(selector) {
         if (failQuery) throw new Error("blocked");
@@ -514,7 +530,7 @@ function fakeBrowser({ scripts = [], body = "", title = "", href = "", popup = t
       body: { innerText: body },
       title,
     },
-    location: { href },
+    location: { href, hostname: u ? u.hostname : "", origin: u ? u.origin : "null", pathname: u ? u.pathname : "" },
     btoa,
   };
   env.window = {
@@ -524,6 +540,10 @@ function fakeBrowser({ scripts = [], body = "", title = "", href = "", popup = t
     },
   };
   env.alert = (message) => env.alerts.push(message);
+  env.confirm = (message) => {
+    env.confirms.push(message);
+    return answer;
+  };
   if (encoder) env.TextEncoder = TextEncoder;
   return env;
 }
@@ -658,15 +678,14 @@ test("parseText stays fast on adversarial input", () => {
     "Marke: BMW x" + fill(" -") + " y CHF 1",
   ];
   for (const input of inputs) {
-    const started = performance.now();
-    const r = L.parseText(input);
-    const ms = performance.now() - started;
+    let r = null;
+    const ms = fastest(() => (r = L.parseText(input)), 200);
     assert.ok(ms < 200, `${input.slice(0, 20)}… took ${ms.toFixed(0)} ms`);
     assert.ok(Array.isArray(plain(r.found)));
   }
-  const started = performance.now();
-  assert.equal(L.decodePayload(fill("A")), null);
-  assert.ok(performance.now() - started < 200);
+  let decoded;
+  assert.ok(fastest(() => (decoded = L.decodePayload(fill("A"))), 200) < 200);
+  assert.equal(decoded, null);
 });
 
 // Regression tests from the review.
@@ -719,8 +738,9 @@ test("a price on request does not take the next line as the price", () => {
   assert.equal(r.vehicle.price, null);
   assert.equal(r.vehicle.km, 45000);
   assert.equal(L.parseText("Prix sur demande\n12'000 km").vehicle.price, null);
-  // a real amount elsewhere still counts
-  assert.equal(L.parseText("Preis auf Anfrage\n45'000 km\nCHF 23'900.–").vehicle.price, 23900);
+  // changed with PARSE-2: on a listing with the price on request, no other amount is taken as the price
+  // (it was 23'900; such an amount is a new price, a leasing value or another car's price)
+  assert.equal(L.parseText("Preis auf Anfrage\n45'000 km\nCHF 23'900.–").vehicle.price, null);
 });
 
 test("an implausible labelled value does not block a later plausible one", () => {
@@ -824,9 +844,8 @@ test("a price is only excl. VAT with a VAT word: not for 'exkl. Überführung' o
   assert.equal(trim.vehicle.priceVatExcl, false);
   // long price lines full of near-markers stay fast
   for (const unit of ["exkl. ", "+ ", "zzgl der der ", "inkl. gesetzl. ", "mwst. ", "exkl der the of 8.1% "]) {
-    const started = performance.now();
-    L.parseText("Preis: CHF 41'900.– " + unit.repeat(Math.ceil(200000 / unit.length)));
-    assert.ok(performance.now() - started < 200, unit);
+    const text = "Preis: CHF 41'900.– " + unit.repeat(Math.ceil(200000 / unit.length));
+    assert.ok(fastest(() => L.parseText(text), 200) < 200, unit);
   }
 });
 
@@ -838,13 +857,21 @@ test("found lists priceVatExcl with every price so a stale flag is never kept", 
   assert.deepEqual(plain(L.parseText("Opel Astra Test").found), ["title", "make", "model"]);
 });
 
-test("title lines longer than 90 characters are not used as the title", () => {
+// Changed with PARSE-3: a title line over 90 characters used to be skipped (title ""), so a later brand
+// line (an equipment item, a badge) became the title. Long dealer titles now count, cut before the
+// equipment list; the brand line next to the price box wins.
+test("long title lines count, cut before an equipment list; the line at the price box wins", () => {
   const long = "BMW X5 xDrive30d Muster mit einer sehr langen Beschreibung, die eher ein Satz als ein Titel ist";
   assert.ok(long.length > 90);
-  assert.equal(L.parseText(`${long}\nCHF 40'000.–`).vehicle.title, "");
+  assert.equal(L.parseText(`${long}\nCHF 40'000.–`).vehicle.title, "BMW X5 xDrive30d Muster mit einer sehr langen Beschreibung");
   assert.equal(L.parseText(`${long}\nBMW X5 Muster\nCHF 40'000.–`).vehicle.title, "BMW X5 Muster");
   const ninety = "BMW " + "x".repeat(86);
   assert.equal(L.parseText(ninety).vehicle.title, ninety);
+  // without a separator a long title is only cut to 120 characters
+  const plain120 = "BMW " + "y".repeat(140);
+  assert.equal(L.parseText(`${plain120}\nCHF 40'000.–`).vehicle.title, plain120.slice(0, 120));
+  // a line over 160 characters is a description, not a title
+  assert.equal(L.parseText(`BMW X5 ${"z ".repeat(90)}\nCHF 40'000.–`).vehicle.title, "");
 });
 
 test("titles, models and link hints never end in half an emoji", () => {
@@ -966,4 +993,535 @@ test("bookmarklet keeps engine power lists and leaves out JSON-LD that would mak
   assert.deepEqual(plain(slim.ld), []);
   assert.equal(L.fromPayload(slim).vehicle.price, 12900);
   assert.equal(L.fromPayload(slim).vehicle.km, 45000);
+});
+
+// ---------------------------------------------------------------------------
+// Corpus: invented listing pages as copied from the portals (test/fixtures/listings)
+// ---------------------------------------------------------------------------
+
+const CORPUS_DIR = new URL("./fixtures/listings/", import.meta.url);
+const CORPUS = JSON.parse(readFileSync(new URL("expected.json", CORPUS_DIR), "utf8"));
+const CORPUS_IDS = Object.keys(CORPUS).filter((id) => !id.startsWith("_"));
+const CORPUS_FIELDS = ["title", "make", "isNew", "firstReg", "km", "ps", "fuel", "gearbox", "price", "priceVatExcl", "newPrice"];
+const corpusText = (id) => readFileSync(new URL(`${id}.txt`, CORPUS_DIR), "utf8");
+
+test("corpus: every invented listing page gives the expected vehicle, field by field", () => {
+  const files = readdirSync(CORPUS_DIR).filter((f) => f.endsWith(".txt")).map((f) => f.slice(0, -4)).sort();
+  assert.deepEqual(files, [...CORPUS_IDS].sort(), "one expectation per text");
+  assert.ok(CORPUS_IDS.length >= 21);
+  for (const id of CORPUS_IDS) {
+    const { url, expected } = CORPUS[id];
+    const r = plain(L.parseText(corpusText(id), url));
+    for (const field of CORPUS_FIELDS) assert.deepEqual(r.vehicle[field], expected[field], `${id}: ${field}`);
+    assert.equal(r.vehicle.url, url, `${id}: url`);
+    assert.deepEqual(r.warnings, [], `${id}: warnings`);
+  }
+});
+
+test("corpus: through the bookmarklet the same vehicle comes out, without contact lines, query or fragment", () => {
+  const href = L.bookmarklet("https://offerten.example/");
+  for (const id of CORPUS_IDS) {
+    const { url, expected } = CORPUS[id];
+    const env = fakeBrowser({ body: corpusText(id), href: `${url}?utm_source=alert&uid=1#galerie` });
+    runBookmarklet(href, env);
+    assert.deepEqual(env.confirms, [], `${id}: no question on the portals`);
+    const payload = L.decodePayload(env.opened[0][0].split("#preis=")[1]);
+    assert.equal(payload.url, url, `${id}: link without query and fragment`);
+    assert.ok(!/@|\d{3} \d{2} \d{2}|Tel\.|Tél\.|Telefon:/.test(payload.text), `${id}: no contact line`);
+    const r = plain(L.fromPayload(payload));
+    for (const field of CORPUS_FIELDS) assert.deepEqual(r.vehicle[field], expected[field], `${id}: ${field}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Regression tests for the second review (invented texts; ’ as thousands mark, as on the portals)
+// ---------------------------------------------------------------------------
+
+const car = (lines, url) => plain(L.parseText(lines.join("\n"), url).vehicle);
+const ldCar = (fields, extra = {}) => plain(L.fromPayload({ v: 1, ld: [{ "@type": "Car", name: "BMW X3 Muster", ...fields }], text: "", ...extra }).vehicle);
+const payloadOf = (env) => L.decodePayload(env.opened[0][0].split("#preis=")[1]);
+
+test("PARSE-1: other cars after the data are cut off, also under unknown headings or none", () => {
+  const newCar = ["VOLVO EX30 Muster", "CHF 39’950.–", "Fahrzeugzustand", "Neu", "Erstzulassung", "–", "Kilometer", "10 km"];
+  const card = ["VOLVO XC40 B4 Test", "CHF 29’800.–", "04.2022", "38’100 km", "136 PS", "Benzin", "Automat"];
+  const headings = [
+    "Weitere Angebote dieses Händlers", "Das könnte dir auch gefallen", "Zuletzt angesehen", "Mehr Fahrzeuge von Muster Auto AG",
+    "Autres véhicules de ce garage", "Altri veicoli di questo rivenditore", "Potrebbe interessarti anche", "Recently viewed",
+  ];
+  for (const heading of headings) {
+    const v = car([...newCar, heading, ...card]);
+    assert.deepEqual([v.isNew, v.firstReg, v.km, v.ps, v.fuel, v.gearbox], [true, "", 10, null, "", ""], heading);
+  }
+  // a card right after the data, without any heading
+  const used = ["BMW X3 xDrive 20d Muster", "CHF 41’900.–", "Fahrzeugzustand", "Occasion", "Erstzulassung", "03.2022", "Kilometer", "48’500 km"];
+  const v = car([...used, "BMW X1 sDrive 18i Test", "CHF 29’900.–", "05.2021", "136 PS", "Benzin", "Automat"]);
+  assert.deepEqual([v.firstReg, v.km, v.ps, v.fuel, v.gearbox], ["2022-03", 48500, null, "", ""]);
+  // cards with the main car's own name (the dealer's identical cars) are cut at their heading
+  const twin = car([...used, "Weitere Fahrzeuge dieses Händlers", "BMW X3 xDrive 20d Muster", "CHF 39’900.–", "136 PS", "Benzin"]);
+  assert.deepEqual([twin.ps, twin.fuel], [null, ""]);
+  // a new car's age never comes from an unlabelled date
+  assert.equal(car(["VOLVO EX30 Muster", "CHF 39’950.–", "Zustand", "Neu", "Lieferung", "04.2022"]).firstReg, "");
+});
+
+test("PARSE-2: with the price on request no other amount becomes the price", () => {
+  const head = ["PORSCHE 911 Carrera 4S Muster", "Preis auf Anfrage"];
+  const np = car([...head, "Neupreis", "CHF 214’600.–"]);
+  assert.deepEqual([np.price, np.newPrice], [null, 214600]);
+  assert.equal(car([...head, "Anzahlung", "CHF 28’000.–"]).price, null);
+  assert.equal(car([...head, "Monatliche Rate", "CHF 1’890.–"]).price, null);
+  assert.equal(car([...head, "Erstzulassung", "05.2021", "Das könnte dir auch gefallen", "PORSCHE 911 Test", "CHF 139’900.–"]).price, null);
+  assert.equal(car(["PORSCHE 911 Essai", "Prix sur demande", "Prix neuf", "CHF 214 600.–"]).price, null);
+  assert.equal(car(["PORSCHE 911 Prova", "Prezzo su richiesta", "Prezzo nuovo", "CHF 214’600.–"]).price, null);
+  assert.equal(car(["PORSCHE 911 Muster", "Preis", "auf Anfrage", "Neupreis", "CHF 214’600.–"]).price, null);
+  assert.equal(car(["PORSCHE 911 Muster", "Auf Anfrage", "Neupreis", "CHF 214’600.–"]).price, null);
+  // no price shown at all: a new-price, down-payment or residual-value line is no price either
+  assert.equal(car(["PORSCHE 911 Muster", "Neupreis", "CHF 214’600.–"]).price, null);
+  assert.equal(car(["PORSCHE 911 Muster", "Erstzulassung", "05.2021", "Anzahlung", "CHF 28’000.–", "Restwert", "CHF 61’000.–"]).price, null);
+  assert.ok(!L.parseText([...head, "Neupreis", "CHF 214’600.–"].join("\n")).found.includes("price"));
+  // a leasing row "auf Anfrage" says nothing about the price
+  assert.equal(car(["PORSCHE 911 Muster", "CHF 139’900.–", "Leasing", "Auf Anfrage"]).price, 139900);
+});
+
+test("PARSE-3: the title is the brand line at the price box, never a badge, breadcrumb or equipment line", () => {
+  const long = "AUDI A4 Avant 40 TDI quattro S line Muster Edition S-tronic (CH) - Matrix LED, ACC, AHK, Virtual Cockpit";
+  const a = car([long, "CHF 32’800.–", "Audi virtual cockpit plus"]);
+  const want = "Audi A4 Avant 40 TDI quattro S line Muster Edition S-tronic (CH)";
+  assert.deepEqual([a.title, a.make, a.model], [want, "Audi", want.slice(5)]);
+  assert.equal(car(["Mercedes-Benz Certified", "MERCEDES-BENZ A 200 Progressive Muster", "CHF 26’900.–"]).title, "Mercedes-Benz A 200 Progressive Muster");
+  assert.equal(car(["BMW Premium Selection", "BMW 320d xDrive Touring Muster", "CHF 26’900.–"]).title, "BMW 320d xDrive Touring Muster");
+  assert.equal(car(["Audi Approved :plus", "AUDI Q3 Muster", "CHF 26’900.–"]).title, "Audi Q3 Muster");
+  assert.equal(car(["Startseite", "Auto", "BMW", "BMW X3", "BMW X3 xDrive 20d M Sport Muster", "CHF 41’900.–"]).title, "BMW X3 xDrive 20d M Sport Muster");
+  assert.equal(car(["Startseite › Occasionen › BMW › X3", "BMW X3 xDrive 20d Muster", "CHF 41’900.–"]).title, "BMW X3 xDrive 20d Muster");
+  assert.equal(car(["BMW Financial Services", "Audi Zentrum Muster AG", "AUDI Q3 Muster", "CHF 26’900.–"]).title, "Audi Q3 Muster");
+  // price first (a phone layout): the title right below the price box
+  assert.equal(car(["CHF 41’900.–", "BMW X3 xDrive 20d Muster", "03.2022"]).title, "BMW X3 xDrive 20d Muster");
+  // bookmarklet: the text title at the price box wins; without one, the page title beats an equipment line
+  const url = "https://www.autoscout24.ch/de/d/audi-a4-avant-40-tdi-quattro-muster-00000006";
+  const p = L.fromPayload({ v: 1, url, title: `${long.slice(0, 80)} kaufen - AutoScout24`, text: [long, "CHF 32’800.–", "Audi virtual cockpit plus"].join("\n") });
+  assert.equal(p.vehicle.title, want);
+  const q = L.fromPayload({ v: 1, url, title: "AUDI A4 Avant 40 TDI Muster kaufen - AutoScout24", text: "Highlights\nAudi virtual cockpit plus\nErstzulassung\n03.2021" });
+  assert.equal(q.vehicle.title, "Audi A4 Avant 40 TDI Muster");
+  const longPage = L.fromPayload({ v: 1, url, title: `${long} kaufen - AutoScout24`, text: "" });
+  assert.equal(longPage.vehicle.title, want);
+});
+
+test("PARSE-4: mileage per year of a leasing calculator is no odometer", () => {
+  const rows = [
+    ["MERCEDES-BENZ GLC Muster", "CHF 58’700.–", "Kilometer pro Jahr", "10’000 km", "Kilometer", "23’400 km"],
+    ["MERCEDES-BENZ GLC Muster", "CHF 58’700.–", "Laufleistung pro Jahr", "15’000 km", "Kilometer", "23’400 km"],
+    ["MERCEDES-BENZ GLC Muster", "CHF 58’700.–", "Kilometer/Jahr", "10’000 km", "Kilometer", "23’400 km"],
+    ["MERCEDES-BENZ GLC Muster", "CHF 58’700.–", "km pro Jahr", "10’000 km", "Kilometer", "23’400 km"],
+    ["PEUGEOT 3008 Essai", "CHF 23 400.–", "Kilométrage annuel", "10 000 km", "Kilométrage", "23 400 km"],
+    ["PEUGEOT 3008 Essai", "CHF 23 400.–", "km par an", "10 000 km", "Kilométrage", "23 400 km"],
+    ["FIAT 500X Prova", "CHF 18’900.–", "Chilometraggio annuo", "10’000 km", "Chilometraggio", "23’400 km"],
+    ["FIAT 500X Prova", "CHF 18’900.–", "km all'anno", "10’000 km", "Chilometraggio", "23’400 km"],
+    ["BMW X3 Muster", "CHF 41’900.–", "Mileage per year", "10’000 km", "Mileage", "23’400 km"],
+    // the visible text lists every option of a select
+    ["MERCEDES-BENZ GLC Muster", "CHF 58’700.–", "Kilometer pro Jahr", "5’000 km", "10’000 km", "15’000 km", "Kilometer", "23’400 km"],
+  ];
+  for (const lines of rows) assert.equal(car(lines).km, 23400, lines[2]);
+  // without an odometer row nothing is taken from the calculator
+  assert.equal(car(["MERCEDES-BENZ GLC Muster", "CHF 58’700.–", "Kilometer pro Jahr", "5’000 km", "10’000 km", "Laufzeit", "48 Monate"]).km, null);
+  assert.equal(car(["MERCEDES-BENZ GLC Muster", "CHF 58’700.–", "Kilometer/Jahr", "10’000 km"]).km, null);
+  assert.equal(car(["BMW X3 Muster", "CHF 41’900.–", "Leasing: 48 Monate, 10’000 km/Jahr"]).km, null);
+  // search filters are no values either
+  const filters = car(["BMW X3 Muster", "CHF 41’900.–", "Erstzulassung ab", "2015", "Kilometer bis", "50’000 km", "Preis bis", "CHF 50’000"]);
+  assert.deepEqual([filters.price, filters.firstReg, filters.km], [41900, "", null]);
+});
+
+test("PARSE-5: new-price and option rows in any language are never the price", () => {
+  for (const label of ["Prezzo di listino", "Prezzo a nuovo", "Prezzo catalogo", "Prezzo nuovo"]) {
+    const v = car(["FIAT 500X Prova", "CHF 18’900.–", label, "CHF 32’400.–"]);
+    assert.deepEqual([v.price, v.newPrice], [18900, 32400], label);
+  }
+  for (const label of ["Prix à neuf", "Prix neuf", "Prix catalogue", "Prix de catalogue", "Prix du neuf"]) {
+    const v = car(["PEUGEOT 3008 Essai", "CHF 24 900.–", label, "CHF 41 300.–"]);
+    assert.deepEqual([v.price, v.newPrice], [24900, 41300], label);
+  }
+  for (const label of ["Neupreis", "Katalogpreis", "Neupreis inkl. Optionen", "Listenpreis", "New price", "List price"]) {
+    const v = car(["AUDI A6 Muster", "CHF 39’800.–", label, "CHF 92’350.–"]);
+    assert.deepEqual([v.price, v.newPrice], [39800, 92350], label);
+  }
+  for (const label of ["Prix des options", "Preis Sonderausstattung", "Optionen", "Preis gesenkt", "Preis unter Marktwert", "Preis bis"]) {
+    assert.equal(car(["AUDI A6 Muster", "CHF 39’800.–", label, "CHF 6’200.–"]).price, 39800, label);
+  }
+  // a VAT note or an inclusion note on a price label is fine
+  assert.equal(car(["AUDI A6 Muster", "Preis inkl. MwSt.", "CHF 39’800.–"]).price, 39800);
+  assert.equal(car(["AUDI A6 Muster", "Preis inkl. Überführung", "CHF 39’800.–"]).price, 39800);
+  // an option price is no price either when the main price is missing
+  assert.equal(car(["AUDI A6 Muster", "Preis Sonderausstattung", "CHF 21’700.–"]).price, null);
+  assert.equal(car(["PEUGEOT 3008 Essai", "Prix des options CHF 6 200.–"]).price, null);
+});
+
+test("PARSE-6: a dealer link, an in-page navigation or a search link before the data does not cut it off", () => {
+  const data = ["Fahrzeugzustand", "Occasion", "Erstzulassung", "03.2022", "Kilometer", "48’500 km"];
+  const between = [
+    ["Muster Garage AG", "Weitere Fahrzeuge (124)"],
+    ["Übersicht", "Ausstattung", "Ähnliche Fahrzeuge"],
+    ["Ähnliche Fahrzeuge suchen"],
+    ["Muster Garage AG", "Mehr von diesem Händler"],
+    ["Alle Fahrzeuge des Händlers anzeigen"],
+  ];
+  for (const lines of between) {
+    const v = car(["BMW X3 Muster", "CHF 41’900.–", ...lines, ...data]);
+    assert.deepEqual([v.isNew, v.firstReg, v.km], [false, "2022-03", 48500], lines.join(" / "));
+  }
+  const fr = car(["PEUGEOT 3008 Essai", "CHF 24 900.–", "Aperçu", "Équipements", "Véhicules similaires", "État", "Occasion", "Kilométrage", "54 300 km"]);
+  assert.deepEqual([fr.isNew, fr.km], [false, 54300]);
+  // a leasing teaser is no price box
+  const lease = car(["BMW X3 Muster", "Leasing ab CHF 499.–/Mt.", "Weitere Fahrzeuge des Händlers", "CHF 41’900.–", "Erstzulassung", "03.2022"]);
+  assert.deepEqual([lease.price, lease.firstReg], [41900, "2022-03"]);
+});
+
+test("PARSE-7: a condition badge or chip near the title gives the condition", () => {
+  assert.equal(car(["KIA Sportage Muster", "Neuwagen", "CHF 46’950.–", "0 km"]).isNew, true);
+  assert.equal(car(["Neuwagen", "Sofort verfügbar", "KIA Sportage Muster", "CHF 46’950.–"]).isNew, true);
+  assert.equal(car(["1 / 18", "Neu", "VOLVO EX30 Muster", "CHF 39’950.–"]).isNew, true);
+  assert.equal(car(["1 / 15", "Nuovo", "TOYOTA Yaris Cross Prova", "CHF 33’490.–"]).isNew, true);
+  for (const badge of ["Occasion", "Gebrauchtwagen", "Vorführwagen", "Vorführfahrzeug", "Tageszulassung", "Usato", "OccasionAb MFK"]) {
+    assert.equal(car(["KIA Sportage Muster", badge, "CHF 26’950.–"]).isNew, false, badge);
+  }
+  assert.equal(car(["KIA Sportage Muster", "CHF 46’950.–", "NeuwagenSofort verfügbar"]).isNew, true);
+  assert.equal(car(["Accueil › Occasions › Volkswagen › Tiguan", "VW Tiguan Essai", "Prix CHF 26'500.-"]).isNew, false);
+  // the portal's menu ("Occasionen", "Neuwagen") above the title is no badge, and a label wins
+  assert.equal(car(["autolina", "Occasionen", "Neuwagen", "Händler", "Login", "Startseite", "SKODA Octavia Muster", "CHF 31'900.-"]).isNew, null);
+  assert.equal(car(["KIA Sportage Muster", "Neuwagen", "CHF 46’950.–", "Zustand", "Tageszulassung"]).isNew, false);
+  // a short "Neu" further down is something else (new tyres)
+  assert.equal(car(["KIA Sportage Muster", "CHF 26’950.–", "Erstzulassung", "03.2021", "Kilometer", "41’000 km", "Reifen", "Neu"]).isNew, null);
+});
+
+test("PARSE-8: after a price drop the current price counts", () => {
+  assert.equal(car(["BMW X3 Muster", "CHF 43’900.– CHF 41’900.–inkl. MwSt."]).price, 41900);
+  assert.equal(car(["SKODA Kodiaq Muster", "Preis gesenkt", "CHF 29’900.–", "CHF 27’900.–"]).price, 27900);
+  assert.equal(car(["SKODA Kodiaq Muster", "CHF 29’900.–", "CHF 27’900.–", "Leasing ab CHF 319.–/Mt."]).price, 27900);
+  const statt = car(["CUPRA Formentor Muster", "CHF 36’900.- statt CHF 45’600.-", "Neupreis inkl. Optionen", "CHF 45’600.-"]);
+  assert.deepEqual([statt.price, statt.newPrice], [36900, 45600]);
+  assert.equal(car(["CUPRA Formentor Muster", "CHF 36’900.- inkl. 12 Monate Garantie"]).price, 36900);
+  assert.equal(car(["PEUGEOT 3008 Essai", "CHF 24 900.– au lieu de CHF 27 900.–"]).price, 24900);
+  assert.equal(car(["CUPRA Formentor Muster", "Preis", "CHF 36’900.- statt CHF 45’600.-"]).price, 36900);
+  assert.equal(car(["CUPRA Formentor Muster", "Preis: CHF 36’900.– inkl. 12 Monate Garantie, Neuwagen"]).price, 36900);
+  assert.equal(car(["CUPRA Formentor Muster", "statt CHF 45’600.– nur CHF 36’900.–"]).price, 36900);
+  // a saving or a monthly amount is no price
+  assert.equal(car(["CUPRA Formentor Muster", "Sie sparen CHF 8’700.-", "CHF 36’900.-"]).price, 36900);
+  assert.equal(car(["CUPRA Formentor Muster", "CHF 1’290.–/Mt.", "CHF 36’900.-"]).price, 36900);
+  // a second, higher or much lower amount is no price drop
+  assert.equal(car(["SKODA Kodiaq Muster", "CHF 27’900.–", "CHF 31’500.–"]).price, 27900);
+  assert.equal(car(["SKODA Kodiaq Muster", "CHF 27’900.–", "CHF 1’900.–"]).price, 27900);
+});
+
+test("PARSE-9: table rows copied with tabs give one label/value pair per cell pair", () => {
+  const v = car([
+    "SKODA Octavia Muster", "CHF 31’900.-",
+    "1. Inverkehrsetzung\t03.2022\tKilometer\t48’500 km",
+    "Treibstoff\tDiesel\tGetriebe\tAutomatik (DSG)",
+    "Leistung\t150 PS / 110 kW\tNeupreis\tCHF 52’300.-",
+    "Zustand\tOccasion\tFahrzeug-Nr.\tMU-00002",
+  ]);
+  assert.deepEqual([v.firstReg, v.km, v.fuel, v.gearbox, v.ps, v.newPrice, v.isNew], ["2022-03", 48500, "diesel", "automatic", 150, 52300, false]);
+  const back = car(["SKODA Octavia Muster", "CHF 31’900.-", "Kilometer\t48’500 km\t1. Inverkehrsetzung\t03.2022"]);
+  assert.deepEqual([back.firstReg, back.km], ["2022-03", 48500]);
+  // a year followed by the next label is no mileage, also when the cells were joined with spaces
+  assert.equal(car(["SKODA Octavia Muster", "CHF 31’900.-", "Baujahr 2022 Kilometer 48’500"]).km, null);
+});
+
+test("PARSE-10: first registration labels in all languages; inspection, warranty and service dates never count", () => {
+  const reg = (lines) => car(lines).firstReg;
+  assert.equal(reg(["PEUGEOT 3008 Essai", "CHF 24 900.–", "Dernière expertise", "04.2024", "Première immatriculation", "07.2020"]), "2020-07");
+  assert.equal(reg(["PEUGEOT 3008 Essai", "CHF 24 900.–", "Garantie", "jusqu'au", "07.2027", "1re immatriculation", "07.2020"]), "2020-07");
+  assert.equal(reg(["PEUGEOT 3008 Essai", "CHF 24 900.–", "1ère immatriculation: 07/2020"]), "2020-07");
+  assert.equal(reg(["PEUGEOT 3008 Essai", "CHF 24 900.–", "Mise en circulation", "07.2020"]), "2020-07");
+  assert.equal(reg(["BMW X3 Muster", "CHF 41’900.–", "Garantie bis", "03.2027", "1. Inverkehrssetzung", "03.2022"]), "2022-03");
+  assert.equal(reg(["BMW X3 Muster", "CHF 41’900.–", "1. Zulassung", "03.2022"]), "2022-03");
+  assert.equal(reg(["FIAT 500X Prova", "CHF 18’900.–", "Collaudo", "05.2024", "Immatricolazione", "04.2022"]), "2022-04");
+  assert.equal(reg(["OPEL Astra Muster", "CHF 12’900.–", "Jahrgang", "2019"]), "2019-07");
+  for (const label of ["Letzte MFK", "Nächste MFK", "Dernière expertise", "Expertisée", "Garantie bis", "Service", "Collaudo", "Batteriegarantie bis", "Modelljahr"]) {
+    assert.equal(reg(["BMW X3 Muster", "CHF 41’900.–", label, "02.2025"]), "", label);
+  }
+});
+
+test("PARSE-11: charging power is no engine power", () => {
+  const ps = (lines) => car(lines).ps;
+  assert.equal(ps(["RENAULT Megane E-Tech Essai", "CHF 27 400.–", "Puissance de charge (DC)", "130 kW", "Puissance", "220 ch"]), 220);
+  assert.equal(ps(["RENAULT Megane E-Tech Essai", "CHF 27 400.–", "Puissance de charge (AC)", "22 kW", "Puissance", "220 ch"]), 220);
+  assert.equal(ps(["FIAT 600e Prova", "CHF 29’900.–", "Potenza di ricarica DC", "100 kW", "Potenza", "156 CV"]), 156);
+  assert.equal(ps(["VW ID.4 Muster", "CHF 33’900.–", "Leistung (Laden DC)", "150 kW", "Leistung", "204 PS"]), 204);
+  assert.equal(ps(["VW ID.4 Muster", "CHF 33’900.–", "Charging power", "150 kW"]), null);
+  assert.equal(ps(["RENAULT Megane E-Tech Essai", "CHF 27 400.–", "Puissance de charge (DC)", "130 kW"]), null);
+  assert.equal(ps(["RENAULT Megane E-Tech Essai", "CHF 27 400.–", "Puissance fiscale", "7 CV"]), null);
+});
+
+test("PARSE-12: a VAT note right above or below the price counts, one that belongs to another amount does not", () => {
+  const vat = (lines) => {
+    const v = car(lines);
+    return [v.price, v.priceVatExcl];
+  };
+  assert.deepEqual(vat(["VW Caddy Muster", "Preis exkl. 8.1% MwSt", "CHF 21’900.–"]), [21900, true]);
+  assert.deepEqual(vat(["VW Caddy Muster", "Preis (exkl. 8.1 % MwSt.)", "CHF 21’900.–"]), [21900, true]);
+  assert.deepEqual(vat(["VW Caddy Muster", "exkl. MwSt.", "CHF 21’900.–"]), [21900, true]);
+  assert.deepEqual(vat(["VW Caddy Muster", "Nettopreis exkl. MwSt.", "CHF 21’900.–"]), [21900, true]);
+  assert.deepEqual(vat(["VW Caddy Muster", "CHF 21’900.–", "exkl. MwSt."]), [21900, true]);
+  assert.deepEqual(vat(["FORD Transit Essai", "Prix HT (TVA 8,1 % en sus)", "CHF 32 900.–"]), [32900, true]);
+  assert.deepEqual(vat(["FORD Transit Essai", "CHF 32 900.– HT", "CHF 35 565.– TTC"]), [32900, true]);
+  assert.deepEqual(vat(["BMW X3 Muster", "CHF 41’900.– (CHF 38’760.– exkl. MwSt.)"]), [41900, false]);
+  assert.deepEqual(vat(["BMW X3 Muster", "CHF 41’900.– / exkl. MwSt. CHF 38’760.–"]), [41900, false]);
+  assert.deepEqual(vat(["BMW X3 Muster", "Preis: CHF 41’900.– (CHF 38’760.– exkl. MwSt.)"]), [41900, false]);
+  assert.deepEqual(vat(["BMW X3 Muster", "CHF 38’760.– exkl. MwSt. / CHF 41’900.– inkl. MwSt."]), [38760, true]);
+  // a title above the price is no VAT note, a line with its own amount below neither
+  assert.deepEqual(vat(["VW Caddy Cargo Netto Muster", "CHF 21’900.–", "Leasing ab CHF 309.–/Mt. exkl. MwSt."]), [21900, false]);
+});
+
+test("PARSE-13: HTML entities in JSON-LD strings are decoded", () => {
+  const a = ldCar({ name: "LYNK &amp; CO 01 Muster", brand: { "@type": "Brand", name: "Lynk &amp; Co" }, offers: { price: 39900, priceCurrency: "CHF" } });
+  assert.deepEqual([a.title, a.make, a.model], ["Lynk & Co 01 Muster", "Lynk & Co", "01 Muster"]);
+  const named = ldCar({ name: "BMW X3 xDrive 20d &#8211; &quot;Muster&quot; &#x26; &lt;Test&gt;&nbsp;&#39;Edition&#39; &apos;S&apos;" });
+  assert.equal(named.title, "BMW X3 xDrive 20d – \"Muster\" & <Test> 'Edition' 'S'");
+  // invalid code points and hidden characters are dropped; an unknown or overlong entity stays text
+  assert.equal(ldCar({ name: "Opel Astra &#0;&#xD800;&#8238;Muster &#99999999; &copy;" }).title, "Opel Astra Muster &#99999999; &copy;");
+  assert.equal(ldCar({ name: "Astra Muster", brand: "Opel &amp; Co" }).make, "Opel");
+});
+
+test("PARSE-14: JSON-LD prices, mileage, power, condition and VAT in other shapes", () => {
+  assert.equal(ldCar({ offers: { "@type": "AggregateOffer", lowPrice: 41900, highPrice: 41900, priceCurrency: "CHF" } }).price, 41900);
+  assert.equal(ldCar({ offers: { "@type": "AggregateOffer", lowPrice: "41900", priceCurrency: "CHF" } }).price, 41900);
+  assert.equal(ldCar({ offers: { "@type": "AggregateOffer", lowPrice: 39900, highPrice: 44900, priceCurrency: "CHF" } }).price, null);
+  assert.equal(ldCar({ offers: { "@type": "Offer", priceSpecification: { price: 41900, priceCurrency: "CHF" } } }).price, 41900);
+  const specs = [{ price: 38500, priceCurrency: "EUR" }, { price: 41900, priceCurrency: "CHF" }];
+  assert.equal(ldCar({ offers: { "@type": "Offer", priceSpecification: specs } }).price, 41900);
+  // price 0 means "on request": no price and no warning
+  const zero = L.fromPayload({ v: 1, ld: [{ "@type": "Car", name: "BMW X3 Muster", offers: { price: 0, priceCurrency: "CHF" } }], text: "" });
+  assert.deepEqual([zero.vehicle.price, plain(zero.warnings)], [null, []]);
+  assert.equal(ldCar({ mileageFromOdometer: "48’500 km" }).km, 48500);
+  assert.equal(ldCar({ mileageFromOdometer: { value: "48500 km", unitCode: "KMT" } }).km, 48500);
+  assert.equal(ldCar({ mileageFromOdometer: { value: "30'000 mi" } }).km, null);
+  assert.equal(ldCar({ vehicleEngine: { enginePower: { value: 190, unitCode: "N12" } } }).ps, 190);
+  assert.equal(ldCar({ vehicleEngine: { enginePower: "190 PS" } }).ps, 190);
+  assert.equal(ldCar({ vehicleEngine: { enginePower: { value: "140 kW" } } }).ps, 190); // 140 × 1.35962 = 190.3
+  assert.equal(ldCar({ vehicleEngine: { enginePower: { value: "190" } } }).ps, null); // no unit: unknown
+  for (const [cond, isNew] of [["Occasion", false], ["used", false], ["UsedCondition", false], ["https://schema.org/NewCondition", true], ["Neuwagen", true]]) {
+    assert.equal(ldCar({ itemCondition: cond }).isNew, isNew, cond);
+  }
+  // valueAddedTaxIncluded false marks the JSON-LD price as excl. VAT, also on a priceSpecification
+  const excl = ldCar({ offers: { price: 38760, priceCurrency: "CHF", valueAddedTaxIncluded: false } });
+  assert.deepEqual([excl.price, excl.priceVatExcl], [38760, true]);
+  const spec = ldCar({ offers: { price: 38760, priceCurrency: "CHF", priceSpecification: { price: 38760, valueAddedTaxIncluded: false } } });
+  assert.deepEqual([spec.price, spec.priceVatExcl], [38760, true]);
+  const incl = ldCar({ offers: { price: 41900, priceCurrency: "CHF", valueAddedTaxIncluded: true } }, { text: "CHF 41’900.– exkl. MwSt." });
+  assert.deepEqual([incl.price, incl.priceVatExcl], [41900, false]);
+  // the bookmarklet keeps these keys
+  const offers = { "@type": "AggregateOffer", lowPrice: 38760, highPrice: 38760, priceCurrency: "CHF", priceSpecification: { price: 38760, valueAddedTaxIncluded: false } };
+  const env = fakeBrowser({ href: "https://www.autoscout24.ch/de/d/bmw-x3-muster-00000001", scripts: [JSON.stringify({ "@type": "Car", name: "BMW X3 Muster", offers })] });
+  runBookmarklet(L.bookmarklet("https://offerten.example/"), env);
+  const payload = payloadOf(env);
+  assert.deepEqual(plain(payload.ld[0].offers), offers);
+  assert.deepEqual([L.fromPayload(payload).vehicle.price, L.fromPayload(payload).vehicle.priceVatExcl], [38760, true]);
+});
+
+test("PARSE-15: a unit in the label applies to a bare value", () => {
+  const ps = (lines) => car(["HYUNDAI Tucson Muster", "CHF 33’900.–", ...lines]).ps;
+  assert.equal(ps(["Leistung (kW)", "169"]), 230); // 169 × 1.35962 = 229.8
+  assert.equal(ps(["Leistung (kW) 169"]), 230);
+  assert.equal(ps(["Leistung (PS)", "230"]), 230);
+  assert.equal(ps(["Leistung (PS) 230"]), 230);
+  assert.equal(ps(["Leistung in kW: 169"]), 230);
+  assert.equal(ps(["Leistung kW", "169"]), 230);
+  assert.equal(ps(["Puissance (ch)", "230"]), 230);
+  // a unit in the value wins
+  assert.equal(ps(["Leistung (kW)", "230 PS"]), 230);
+  const v = car(["HYUNDAI Tucson Muster", "Preis (CHF)", "33’900.-", "Kilometerstand (km)", "18’700"]);
+  assert.deepEqual([v.price, v.km], [33900, 18700]);
+});
+
+test("PARSE-16: JSON-LD of the listing's car wins over other products and standalone offers", () => {
+  const main = { "@type": "Car", name: "BMW X3 xDrive 20d Muster", brand: { name: "BMW" }, offers: { price: 41900, priceCurrency: "CHF" }, mileageFromOdometer: { value: 48500, unitCode: "KMT" } };
+  const p = (ld, extra = {}) => plain(L.fromPayload({ v: 1, ld, text: "", ...extra }).vehicle);
+  const product = { "@type": "Product", name: "AUDI Q5 40 TDI Test", brand: { name: "Audi" }, offers: { price: 44500, priceCurrency: "CHF" }, mileageFromOdometer: { value: 29800, unitCode: "KMT" } };
+  const a = p([product, main]);
+  assert.deepEqual([a.title, a.price, a.km], ["BMW X3 xDrive 20d Muster", 41900, 48500]);
+  assert.equal(p([{ "@type": "Offer", name: "Leasing ab", price: 1290, priceCurrency: "CHF" }, main]).price, 41900);
+  // a standalone offer gives no price at all
+  assert.equal(p([{ "@type": "Offer", price: 1290, priceCurrency: "CHF" }, { "@type": "Car", name: "BMW X3 Muster" }]).price, null);
+  // of several cars, the one that matches the page title and the link
+  const other = { "@type": "Car", name: "BMW X1 sDrive 18i Test", offers: { price: 29900, priceCurrency: "CHF" }, mileageFromOdometer: { value: 61000, unitCode: "KMT" } };
+  const b = p([other, main], { title: "BMW X3 xDrive 20d Muster kaufen - AutoScout24", url: "https://www.autoscout24.ch/de/d/bmw-x3-xdrive-20d-muster-00000001" });
+  assert.deepEqual([b.title, b.price, b.km], ["BMW X3 xDrive 20d Muster", 41900, 48500]);
+  // fields never mix between cars: a gap stays a gap (the text may fill it)
+  const c = p([{ ...main, mileageFromOdometer: undefined }, other]);
+  assert.deepEqual([c.title, c.km], ["BMW X3 xDrive 20d Muster", null]);
+  // a Product counts when there is no car object
+  assert.equal(p([product]).price, 44500);
+  // JSON-LD under mainEntity, and an Offer's price for the car it offers, also through the bookmarklet
+  const href = L.bookmarklet("https://offerten.example/");
+  const scripts = [
+    JSON.stringify({ "@type": "WebPage", mainEntity: { "@type": "Car", name: "BMW X3 Muster", mileageFromOdometer: { value: 48500, unitCode: "KMT" } } }),
+    JSON.stringify({ "@type": "Offer", price: 41900, priceCurrency: "CHF", itemCondition: "https://schema.org/UsedCondition", itemOffered: { "@type": "Car", name: "BMW X3 Muster" } }),
+  ];
+  const env = fakeBrowser({ href: "https://www.autoscout24.ch/de/d/bmw-x3-muster-00000001", scripts });
+  runBookmarklet(href, env);
+  const r = plain(L.fromPayload(payloadOf(env)).vehicle);
+  assert.deepEqual([r.title, r.price, r.km, r.isNew], ["BMW X3 Muster", 41900, 48500, false]);
+});
+
+test("PARSE-17: a JSON-LD fuel list and a vaguer JSON-LD fuel give way to the plug-in hybrid", () => {
+  const fuel = (fuelType, text = "") => L.fromPayload({ v: 1, ld: [{ "@type": "Car", name: "MERCEDES-BENZ GLC 300 e Muster", fuelType }], text }).vehicle.fuel;
+  assert.equal(fuel(["Elektro", "Benzin"]), "phev");
+  assert.equal(fuel(["Benzin", "Elektro"]), "phev");
+  assert.equal(fuel(["Diesel", { name: "Elektro" }]), "phev");
+  assert.equal(fuel(["Elektro", "Benzin"], "Treibstoff\nVollhybrid (Benzin/Elektro)"), "hybrid");
+  assert.equal(fuel("Elektro", "Treibstoff\nPlug-in-Hybrid Benzin/Elektro"), "phev");
+  assert.equal(fuel(["Elektro", "Benzin"], "Treibstoff\nPlug-in-Hybrid Benzin/Elektro"), "phev");
+  assert.equal(fuel("Benzin", "Treibstoff\nMild-Hybrid Benzin/Elektro"), "hybrid");
+  // an explicit JSON-LD fuel stays when the text is not more specific
+  assert.equal(fuel("Plug-in-Hybrid", "Treibstoff\nHybrid"), "phev");
+  assert.equal(fuel("Elektro", "Treibstoff\nElektro"), "electric");
+  assert.equal(fuel("Diesel", "Treibstoff\nBenzin"), "diesel");
+});
+
+test("PARSE-18: ALPINA and other makes of the Swiss portals are known", () => {
+  const a = car(["ALPINA B3 Touring Allrad Muster", "CHF 79’900.–"]);
+  assert.deepEqual([a.title, a.make, a.model], ["Alpina B3 Touring Allrad Muster", "Alpina", "B3 Touring Allrad Muster"]);
+  assert.equal(car(["BMW ALPINA B5 Muster"]).make, "Alpina");
+  const makes = [
+    ["LADA Niva Muster", "Lada"], ["GMC Sierra Muster", "GMC"], ["Lincoln Navigator Muster", "Lincoln"], ["Caterham Seven Muster", "Caterham"],
+    ["Aixam City Muster", "Aixam"], ["Omoda 5 Muster", "Omoda"], ["VinFast VF 8 Muster", "VinFast"], ["Mercedes-Maybach S 580 Muster", "Mercedes-Benz"],
+  ];
+  for (const [line, make] of makes) assert.equal(car([line]).make, make, line);
+  assert.equal(car(["Mercedes-Maybach S 580 Muster"]).title, "Mercedes-Benz Maybach S 580 Muster");
+  assert.deepEqual(plain(L.hintsFromUrl("https://www.autoscout24.ch/de/d/alpina-b3-touring-muster-00000001")), { host: "www.autoscout24.ch", make: "Alpina", model: "B3 Touring Muster" });
+});
+
+test("NEW-parser-1: a warranty mileage or a charging power on the line below its heading is no vehicle value", () => {
+  const base = ["CUPRA Born Muster", "CHF 42’900.–", "Fahrzeugzustand", "Neu", "Erstzulassung", "–", "Kilometer", "–", "Leistung", "231 PS", "Treibstoff", "Elektro"];
+  const rows = [
+    ["Werksgarantie", "5 Jahre / 150’000 km"], ["Batteriegarantie", "8 Jahre / 160’000 km"], ["Garantie", "5 Jahre / 100’000 km"],
+    ["Restgarantie", "24 Monate oder 50’000 km"], ["Service-Intervall", "30’000 km"], ["Garantie", "8 ans / 160 000 km"],
+  ];
+  for (const lines of rows) assert.equal(car([...base, ...lines]).km, null, lines[0]);
+  assert.equal(car(base.filter((l, i) => i !== 6 && i !== 7).concat(["Garantie", "5 Jahre / 100’000 km"])).km, null);
+  assert.equal(car(["CUPRA Born Muster", "CHF 32’900.–", "Erstzulassung", "05.2023", "Kilometer", "auf Anfrage", "Restgarantie", "24 Monate oder 50’000 km"]).km, null);
+  assert.equal(car(["VW ID.4 Muster", "CHF 33’900.–", "Erstzulassung", "05.2022", "Kilometer", "38’000 km", "Ladeleistung DC", "135 kW", "Treibstoff", "Elektro"]).ps, null);
+  assert.equal(car(["VW ID.4 Muster", "CHF 33’900.–", "Max. Ladeleistung (DC)", "135 kW", "Systemleistung", "306 PS"]).ps, null);
+  // unlabelled key facts still count
+  const facts = car(["VW ID.4 Muster", "CHF 33’900.–", "05.2022", "38’000 km", "204 PS", "Elektro", "Automat"]);
+  assert.deepEqual([facts.firstReg, facts.km, facts.ps, facts.fuel, facts.gearbox], ["2022-05", 38000, 204, "electric", "automatic"]);
+});
+
+test("SEC-3: bidi, control and invisible characters never reach a returned string", () => {
+  const hidden = /[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u;
+  const t = L.parseText("Audi A4 Muster \u202e0099 FHC\u0000\u001b\u007f\u0085\nCHF 21'500.–").vehicle;
+  assert.deepEqual([t.title, t.model], ["Audi A4 Muster 0099 FHC", "A4 Muster 0099 FHC"]);
+  const labels = L.parseText("Marke: Opel\u200f\nModell: Astra \u2066Muster\u2069 \u061c\u2060Edition").vehicle;
+  assert.deepEqual([labels.title, labels.make, labels.model], ["Opel Astra Muster Edition", "Opel", "Astra Muster Edition"]);
+  const ld = L.fromPayload({
+    v: 1,
+    ld: [{ "@type": "Car", name: "Seat Leon ST Muster \u202e0099 FHC\u0000\u0085 &#8238;&#x2066;Edition", brand: "Seat\u200f", model: "Leon\u2067 ST" }],
+    text: "",
+  }).vehicle;
+  assert.deepEqual([ld.title, ld.make, ld.model], ["Seat Leon ST Muster 0099 FHC Edition", "Seat", "Leon ST"]);
+  const page = L.fromPayload({ v: 1, title: "Opel Astra \u2067Muster\u2069\u0000 kaufen - AutoScout24", text: "" }).vehicle;
+  assert.equal(page.title, "Opel Astra Muster");
+  for (const s of [t.title, t.make, t.model, labels.title, labels.make, labels.model, ld.title, ld.make, ld.model, page.title, page.make, page.model]) {
+    assert.ok(!hidden.test(s), JSON.stringify(s));
+  }
+});
+
+test("SEC-4: cleanListingUrl drops the fragment, the portals' whole query and tracking parameters elsewhere", () => {
+  const c = L.cleanListingUrl;
+  assert.equal(c("https://www.autoscout24.ch/de/d/seat-leon-st-muster-00000003?utm_source=alert&utm_medium=email&uid=1234567#galerie"), "https://www.autoscout24.ch/de/d/seat-leon-st-muster-00000003");
+  assert.equal(c("HTTPS://AUTOLINA.CH/vehicles/bmw-x5/42?ref=x#top"), "https://autolina.ch/vehicles/bmw-x5/42");
+  assert.equal(c("https://www.autolina.ch:443/de/vehicles/skoda-octavia/0000014?a=1"), "https://www.autolina.ch:443/de/vehicles/skoda-octavia/0000014");
+  const tracked = "https://garage.example/auto?id=42&utm_campaign=x&fbclid=abc&gclid=1&mc_cid=2&mc_eid=3&ref=news&sid=9&sessionid=s1&PHPSESSID=p&token=t&access_token=a&msclkid=m#bilder";
+  assert.equal(c(tracked), "https://garage.example/auto?id=42");
+  assert.equal(c("https://garage.example/auto;jsessionid=ABC123?modell=x5&utm%5Fsource=y"), "https://garage.example/auto?modell=x5");
+  assert.equal(c("https://garage.example/fahrzeug/42?utm_source=a&&"), "https://garage.example/fahrzeug/42");
+  assert.equal(c("https://m.autoscout24.ch/de/d/x-1?lang=de&utm_source=a"), "https://m.autoscout24.ch/de/d/x-1?lang=de");
+  assert.equal(c("https://www.autolina.ch"), "https://www.autolina.ch");
+  for (const bad of ["http://www.autolina.ch/x", "javascript:alert(1)", "https://a.ch/\u202ex", "https://user@a.ch/x", "", null, 42]) assert.equal(c(bad), "", JSON.stringify(bad));
+  // parseText and fromPayload return the cleaned link
+  const url = "https://www.autoscout24.ch/de/d/opel-astra-muster-00000001?utm_source=alert#galerie";
+  assert.equal(L.parseText("CHF 20'000.–", url).vehicle.url, "https://www.autoscout24.ch/de/d/opel-astra-muster-00000001");
+  assert.equal(L.fromPayload({ v: 1, url, text: "" }).vehicle.url, "https://www.autoscout24.ch/de/d/opel-astra-muster-00000001");
+});
+
+test("SEC-2: the bookmarklet leaves lines with an e-mail address or a phone number on the page", () => {
+  const kept = [
+    "Kia Ceed Muster", "CHF 18’000.–", "Erstzulassung", "03.2021", "Kilometer", "41’000 km", "Privatverkäufer M. Muster",
+    "Mo–Fr 07:30–12:00, 13:30–18:30", "Leasing ab CHF 189.–/Mt., 48 Monate, 10’000 km/Jahr", "Garantie +12 Monate", "+20 PS dank Software",
+    "Fahrzeug-Nr. 1234-56", "Stammnummer 123.456.789", "Datum 01.07.2021",
+  ];
+  const dropped = [
+    "Tel. +41 00 000 00 01", "Mobile 000 000 00 02", "Natel: 000/000.00.03", "0041 00 000 00 04", "+49 (0)00 0000000", "0800 000 000",
+    "0000000005", "E-Mail: m.muster@example.invalid", "Kontakt: muster@example.invalid",
+  ];
+  const body = [...kept.slice(0, 7), ...dropped, ...kept.slice(7)].join("\n");
+  const env = fakeBrowser({ body, href: "https://www.autoscout24.ch/de/d/kia-ceed-muster-00000001?utm_source=alert#galerie" });
+  runBookmarklet(L.bookmarklet("https://offerten.example/"), env);
+  const payload = payloadOf(env);
+  assert.deepEqual(payload.text.split("\n"), kept);
+  assert.equal(payload.url, "https://www.autoscout24.ch/de/d/kia-ceed-muster-00000001");
+  assert.deepEqual(env.confirms, []);
+  const r = L.fromPayload(payload).vehicle;
+  assert.deepEqual([r.price, r.firstReg, r.km], [18000, "2021-03", 41000]);
+});
+
+test("NEW-security-1: on a page that is not on AutoScout24 or Autolina the bookmarklet asks first", () => {
+  const href = L.bookmarklet("https://offerten.example/");
+  const page = { body: "Posteingang\nVon: Muster Kundin\nBudget max. CHF 9’000 pro Monat", title: "Posteingang – Webmail", href: "https://mail.example.test/inbox?folder=1#msg-4" };
+  const cancel = fakeBrowser({ ...page, answer: false });
+  runBookmarklet(href, cancel);
+  assert.deepEqual(cancel.confirms, ["Das ist kein Inserat von AutoScout24 oder Autolina. Trotzdem in der CARIFY-App öffnen?"]);
+  assert.deepEqual([cancel.opened, cancel.alerts, cancel.location.href], [[], [], page.href]);
+  const ok = fakeBrowser({ ...page, answer: true });
+  runBookmarklet(href, ok);
+  assert.equal(ok.confirms.length, 1);
+  assert.equal(payloadOf(ok).url, "https://mail.example.test/inbox?folder=1", "no fragment");
+  // the portals and their subdomains never ask
+  for (const url of ["https://www.autoscout24.ch/de/d/x-1", "https://autoscout24.ch/de/d/x-1", "https://m.autoscout24.ch/x", "https://www.autolina.ch/vehicles/x/1", "https://AUTOLINA.CH/x"]) {
+    const env = fakeBrowser({ ...page, href: url, answer: false });
+    runBookmarklet(href, env);
+    assert.deepEqual([env.confirms.length, env.opened.length], [0, 1], url);
+  }
+  // look-alike hosts ask
+  for (const url of ["https://autoscout24.ch.example.test/x", "https://notautolina.ch/x", "https://autoscout24.com/x", "https://autolina.ch.evil.test/x"]) {
+    const env = fakeBrowser({ ...page, href: url, answer: false });
+    runBookmarklet(href, env);
+    assert.deepEqual([env.confirms.length, env.opened.length], [1, 0], url);
+  }
+  // still no network, no eval, no new elements
+  const src = decodeURIComponent(href.slice("javascript:".length));
+  for (const banned of ["fetch", "XMLHttpRequest", "eval(", "Function(", "createElement", "noopener", "innerHTML"]) assert.ok(!src.includes(banned), banned);
+});
+
+test("the new parser steps stay fast on adversarial input", () => {
+  const size = 200000;
+  const fill = (unit) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+  const inputs = [
+    fill("BMW X1 Test\nCHF 29'900.–\n"),
+    fill("BMW X1 Test\tCHF 29'900.–\t"),
+    fill("\t"),
+    fill("Preis auf Anfrage\n"),
+    fill("Kilometer pro Jahr\n10'000 km\n"),
+    fill("Weitere Angebote\n"),
+    fill("CHF 29'900.– CHF 27'900.– statt "),
+    fill("Neuwagen\n"),
+    fill("exkl. MwSt.\nCHF 1'000\n"),
+    fill("Leistung (kW)\n"),
+    "BMW X3 Muster\nCHF 41'900.– " + fill("( / , exkl. "),
+    fill("Mercedes-Benz Certified\n"),
+    "Startseite › " + fill("Occasionen › "),
+    fill("&amp;"),
+    fill("CHF 41'900.–\n"),
+    fill("Werksgarantie\n5 Jahre / 150'000 km\n"),
+  ];
+  for (const input of inputs) {
+    let r = null;
+    const ms = fastest(() => (r = L.parseText(input)), 200);
+    assert.ok(ms < 200, `${JSON.stringify(input.slice(0, 20))}… took ${ms.toFixed(0)} ms`);
+    assert.ok(Array.isArray(plain(r.found)));
+  }
+  const hostile = () => {
+    const ld = Array.from({ length: 10 }, () => ({ "@type": "Car", name: "&amp;".repeat(50000), brand: "&#8238;".repeat(50000), fuelType: ["&lt;".repeat(50000)] }));
+    L.fromPayload({ v: 1, ld, title: "&amp;".repeat(100000), text: fill("&#38;"), url: `https://a.ch/x?${"utm_a=1&".repeat(200)}` });
+  };
+  assert.ok(fastest(hostile, 500) < 500);
+  assert.equal(L.cleanListingUrl(`https://a.ch/x?${"a=1&".repeat(400)}`).length < 2000, true);
 });

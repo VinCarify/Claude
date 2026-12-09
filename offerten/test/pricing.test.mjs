@@ -738,6 +738,43 @@ test("the listing link follows exactly the URL rule of CarifyListing.safeUrl", (
   assert.equal(url("https://www.example.ch/inserat/123?x=1#top"), "https://www.example.ch/inserat/123?x=1#top");
 });
 
+test("the car's name is one line of visible text: bidi, control and invisible characters go (SEC-3)", () => {
+  const title = (t) => P.estimate(usedCar({ title: t }), { ...OPTS, terms: [12] }).vehicle.title;
+  const HIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u;
+  // a bidi override would show «… CHF 9900» in the offer and turn the dealer text around
+  assert.equal(title("Audi A4 Muster \u{202e}0099 FHC"), "Audi A4 Muster 0099 FHC");
+  // C0 and C1 controls, zero-width, format and invisible characters, isolates, BOM, lone surrogates
+  assert.equal(title("Audi\u{0} A4\u{1b} Muster\u{7f}\u{9b}"), "Audi A4 Muster");
+  assert.equal(title("\u{feff}Audi\u{200b} A4 \u{2066}Mus\u{ad}ter\u{2069}\u{200e}\u{e0041}\u{3164}"), "Audi A4 Muster");
+  assert.equal(title("Audi A4 \u{d800}Muster\u{dfff}"), "Audi A4 Muster");
+  // line breaks and tabs become spaces (NEL, line and paragraph separators too)
+  assert.equal(title("Audi A4\nMuster\tQuattro\u{85}Kombi\u{2028}2.0\r\nTDI"), "Audi A4 Muster Quattro Kombi 2.0  TDI");
+  // visible text stays as it is: letters, emoji, typographic characters
+  assert.equal(title("Škoda Superb «L&K» 4×4 \u{1f697} – 2.0 TSI"), "Škoda Superb «L&K» 4×4 \u{1f697} – 2.0 TSI");
+  // at most 200 characters, trimmed, never half an emoji at the end; nothing visible left gives ""
+  assert.equal(title(`${"x".repeat(199)}\u{1f697}`), "x".repeat(199));
+  assert.equal(title(` ${"\u{202e}".repeat(50)}${"y".repeat(250)} `), "y".repeat(200));
+  assert.equal(title("\u{202e}\u{200b} \u{2066}"), "");
+  for (const junk of [42, null, ["Audi"], { title: "Audi" }]) assert.equal(title(junk), "");
+  // seeded random names: always visible text, at most 200 characters, trimmed, the same the next time
+  let seed = 3203;
+  const rnd = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const parts = ["Audi ", "A4", " ", "\t", "\n", "\u{85}", "\u{0}", "\u{1b}", "\u{9b}", "\u{200b}", "\u{200d}", "\u{202e}", "\u{2066}", "\u{2069}", "\u{ad}",
+    "\u{feff}", "\u{fe0f}", "\u{e0041}", "\u{d83d}", "\u{de97}", "\u{1f697}", "\u{2028}", "x".repeat(60)];
+  for (let i = 0; i < 1500; i++) {
+    let s = "";
+    for (let k = Math.floor(rnd() * 12); k > 0; k--) s += parts[Math.floor(rnd() * parts.length)];
+    const once = title(s);
+    const at = `case ${i}: ${JSON.stringify(s)}`;
+    assert.ok(!HIDDEN.test(once) && !/[\u{2028}\u{2029}]/u.test(once), at);
+    assert.ok(once.length <= 200 && once === once.trim(), at);
+    assert.equal(title(once), once, at);
+  }
+});
+
 test("fuel names are normalized to the fuel codes; only electric cars get the steeper curve", () => {
   const fuel = (f) => P.estimate({ price: 30000, fuel: f }, OPTS).vehicle.fuel;
   const expected = {
@@ -927,6 +964,40 @@ test("parsePackage is strict: unknown, missing and out-of-range fields are error
   for (const junk of [null, undefined, 42, "[1,2]", "null", [pkg()]]) assert.equal(P.parsePackage(junk).ok, false);
 });
 
+test("import errors show key names without hidden characters, each at most 40 characters long", () => {
+  const HIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u;
+  const error = (extra) => P.parsePackage(JSON.stringify(Object.assign(pkg(), extra))).error;
+  // the review file: a 100'000-character key, a bidi override and markup (the app sets it as text)
+  const review = error({ ["k".repeat(100000)]: 1, "\u{202e}evil": 1, "<img src=x onerror=alert(1)>": 1 });
+  assert.equal(review, `Unbekannte Felder: ${"k".repeat(39)}\u{2026}, \u{fffd}evil, <img src=x onerror=alert(1)>`);
+  // each run of control, format, invisible or bidi characters shows as one U+FFFD, so a stray one in a
+  // known name stays visible and nothing turns the rest of the text around
+  const hidden = ["\u{0}", "\u{1b}", "\u{7f}", "\u{85}", "\u{9b}", "\u{ad}", "\u{61c}", "\u{180e}", "\u{200b}", "\u{200d}", "\u{200e}", "\u{200f}",
+    "\u{202a}", "\u{202e}", "\u{2060}", "\u{2066}", "\u{2069}", "\u{3164}", "\u{fe0f}", "\u{feff}", "\u{e0041}", "\u{d800}", "\u{dfff}"];
+  for (const ch of hidden) {
+    assert.ok(HIDDEN.test(ch), JSON.stringify(ch));
+    assert.equal(error({ [`paymentFeePct${ch}${ch}`]: 1 }), "Unbekannte Felder: paymentFeePct\u{fffd}", JSON.stringify(ch));
+    assert.equal(error({ [`a${ch}b`]: 1, [`${ch}`]: 2 }), "Unbekannte Felder: a\u{fffd}b, \u{fffd}", JSON.stringify(ch));
+  }
+  // 40 characters stay whole, longer names keep 39 and "…"; counted in code points, so no emoji is split
+  assert.equal(error({ ["x".repeat(40)]: 1 }), `Unbekannte Felder: ${"x".repeat(40)}`);
+  assert.equal(error({ ["x".repeat(41)]: 1 }), `Unbekannte Felder: ${"x".repeat(39)}\u{2026}`);
+  assert.equal(error({ ["\u{1f697}".repeat(45)]: 1 }), `Unbekannte Felder: ${"\u{1f697}".repeat(39)}\u{2026}`);
+  // nested names are cut as a whole, so the group stays readable; an empty name shows as «»
+  assert.equal(error({ depreciation: { ...pkg().depreciation, ["\u{2067}x".repeat(30)]: 1 } }), `Unbekannte Felder: depreciation.${"\u{fffd}x".repeat(13)}\u{2026}`);
+  const margins = pkg().margins;
+  margins[0][`${"n".repeat(50)}\u{202e}`] = 1;
+  assert.equal(error({ margins }), `Unbekannte Felder: margins[0].${"n".repeat(28)}\u{2026}`);
+  assert.equal(error({ "": 1 }), "Unbekannte Felder: \u{ab}\u{bb}");
+  // still at most 10 names, then the count of the others
+  const many = {};
+  for (let i = 0; i < 12; i++) many[`${"\u{202e}".repeat(i + 1)}${"z".repeat(1000)}${i}`] = i;
+  const capped = error(many);
+  assert.ok(capped.endsWith(`, \u{fffd}${"z".repeat(38)}\u{2026} (+2 weitere)`), capped);
+  assert.equal(capped.split(", ").length, 10);
+  assert.ok(!HIDDEN.test(capped) && capped.length <= "Unbekannte Felder: ".length + 10 * 40 + 9 * 2 + " (+2 weitere)".length, capped);
+});
+
 test("texts group thousands with U+2019 like the app, never with a straight apostrophe", () => {
   const straight = /\d['`\u00b4\u2018]\d/;
   const warnings = new Map();
@@ -1041,6 +1112,59 @@ test("labels are cut at 80 characters without a trailing space or half an emoji"
     assert.equal(label(once), once);
     // export and import keep it
     assert.equal(P.parsePackage(JSON.stringify(P.toPackage({ ...P.defaultParams(), label: s }))).params.label, once);
+  }
+});
+
+test("labels keep visible text only: bidi, invisible and format characters go, emoji stay whole", () => {
+  const label = (s) => P.normalizeParams({ label: s }).label;
+  // the review files: a bidi override would turn the rest of the toast and the footnote around
+  assert.equal(P.parsePackage({ ...pkg(), label: "Testwerte \u{202e}(erfunden) Q4" }).params.label, "Testwerte (erfunden) Q4");
+  assert.equal(label("<img src=x onerror=alert(1)> \u{202e}0099 FHC"), "<img src=x onerror=alert(1)> 0099 FHC");
+  // isolates, marks, zero-width characters, soft hyphen, BOM, tags and a variation selector without an emoji
+  assert.equal(label("\u{2067}Kalk\u{ad}ulation\u{2069} \u{200e}Q4\u{200b} 2026\u{feff}\u{e0041}\u{fe0f}"), "Kalkulation Q4 2026");
+  assert.equal(label("Winter\u{2060}\u{2066}2026\u{2069}"), "Winter2026");
+  // emoji keep their joiners, skin tones and variation selectors; a joiner between other characters goes
+  const emoji = ["\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", "\u{2764}\u{fe0f}", "\u{1f44d}\u{1f3fd}", "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}", "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}"];
+  for (const e of emoji) assert.equal(label(`Team ${e} 2026`), `Team ${e} 2026`, JSON.stringify(e));
+  assert.equal(label("a\u{200d}b \u{1f697}\u{200d} x \u{200d}\u{1f697}"), "ab \u{1f697} x \u{1f697}");
+  // nothing visible left: the default label (settings) or the import label (file)
+  assert.equal(label("\u{202e}\u{200b} \u{2066}"), "Beispielwerte");
+  assert.equal(P.parsePackage({ ...pkg(), label: "\u{200b}\u{200b}" }).params.label, "Importierte Kalkulation");
+  // a joiner left at the cut goes too, so the label is the same on the next round
+  const cut = label(`${"x".repeat(77)}${emoji[0]}`);
+  assert.equal(cut, `${"x".repeat(77)}\u{1f468}`);
+  assert.equal(label(cut), cut);
+});
+
+test("property: labels are visible text, at most 80 characters, and stay the same (seeded, 3000 cases)", () => {
+  let seed = 20261209;
+  const rnd = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const pick = (list) => list[Math.floor(rnd() * list.length)];
+  const parts = ["a", "Kalkulation ", " ", "\t", "\u{a0}", "\u{85}", "\u{0}", "\u{200b}", "\u{200d}", "\u{200e}", "\u{202e}", "\u{2066}", "\u{2069}", "\u{ad}",
+    "\u{feff}", "\u{fe0f}", "\u{fe0e}", "\u{e0041}", "\u{1f468}", "\u{1f3fd}", "\u{2764}", "\u{d83d}", "\u{de97}", "\u{1f697}", "\u{301}", "x".repeat(30)];
+  const HIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u;
+  const EP = /\p{Extended_Pictographic}/u;
+  const SELECTOR = /[\u{fe0e}\u{fe0f}]/u;
+  for (let i = 0; i < 3000; i++) {
+    let s = "";
+    for (let k = Math.floor(rnd() * 40); k > 0; k--) s += pick(parts);
+    const at = `case ${i}: ${JSON.stringify(s)}`;
+    const once = P.normalizeParams({ label: s }).label;
+    assert.equal(P.normalizeParams({ label: once }).label, once, at);
+    assert.ok(once.length <= 80 && once === once.trim() && !/\s\s/.test(once), at);
+    // hidden characters only within an emoji: U+200D joins two, U+FE0E/U+FE0F follows one directly
+    const chars = Array.from(once);
+    chars.forEach((ch, j) => {
+      if (!HIDDEN.test(ch)) return;
+      const [prev = "", next = ""] = [chars[j - 1], chars[j + 1]];
+      if (ch === "\u{200d}") assert.ok((EP.test(prev) || /\p{Emoji_Modifier}/u.test(prev) || SELECTOR.test(prev)) && EP.test(next), at);
+      else assert.ok(SELECTOR.test(ch) && EP.test(prev), at);
+    });
+    // export and import keep it
+    assert.equal(P.parsePackage(JSON.stringify(P.toPackage({ ...P.defaultParams(), label: s }))).params.label, once, at);
   }
 });
 

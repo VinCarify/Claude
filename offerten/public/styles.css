@@ -39,6 +39,13 @@
   --r-md: 12px;
   --r-sm: 9px;
   --header-h: 64px;
+
+  /* Preisschätzung: its accents for small text, at least 4.5:1 (the brand pair --accent / white is
+     2.9:1 in light mode). Filled: selected term, primary buttons of the view (white text 5:1). Text
+     on --accent-soft: pressed chips and the adjustment chip (5.2:1). */
+  --est-accent: #b8500f;
+  --est-accent-hover: #a14609;
+  --est-accent-text: #a84a0d;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -72,6 +79,11 @@
     --stage: #0c0d0f;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 32px -12px rgba(0, 0, 0, 0.7);
     --shadow-page: 0 2px 6px rgba(0, 0, 0, 0.4), 0 18px 40px -20px rgba(0, 0, 0, 0.8);
+
+    /* The dark pairs pass already (dark ink on the accent 6.6:1, accent text on its soft tone 8:1). */
+    --est-accent: var(--accent);
+    --est-accent-hover: var(--accent-strong);
+    --est-accent-text: var(--accent-text);
   }
 }
 
@@ -90,6 +102,16 @@
 html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
+  /* The header is sticky: a field that gets the focus (Tab, Shift+Tab) or a jump target scrolls to
+     just below it, never under it. */
+  scroll-padding-top: calc(var(--header-h) + 8px);
+}
+
+/* Phones and tablets, document editor: the Bearbeiten/Vorschau tabs stick below the header too. */
+@media (max-width: 960px) {
+  html:not(:has(body[data-mode="estimate"])) {
+    scroll-padding-top: calc(var(--header-h) + 63px);
+  }
 }
 
 body {
@@ -596,6 +618,23 @@ textarea {
   .app-actions .est-nav {
     width: 36px;
     min-height: 36px;
+  }
+}
+
+/* Below 320px (e.g. a narrow window zoomed in): the logo closes up a little more, so the buttons
+   never cover it. */
+@media (max-width: 319px) {
+  .app-header {
+    padding: 0 6px;
+  }
+
+  .app-logo {
+    font-size: 13px;
+    letter-spacing: 0.02em;
+  }
+
+  .app-actions {
+    gap: 3px;
   }
 }
 
@@ -1262,21 +1301,46 @@ select.input {
   font-size: 14px;
   font-weight: 600;
   box-shadow: var(--shadow);
+  /* A long name from an import file (up to 40 characters without a space) wraps inside on a phone. */
+  overflow-wrap: anywhere;
 }
 
 /* ------------------------------------------------------------------ Preisschätzung */
 
-/* Header button: icon + label, icon only on phones (see max-width 520px below). */
+/* Header button: icon + label, icon only below 600px (see there). */
 .est-nav[aria-pressed="true"] {
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent-text);
+  color: var(--est-accent-text);
 }
 
 .estimate-view {
   max-width: 1280px;
   margin: 0 auto;
   padding: 20px 20px 80px;
+}
+
+/* Primary buttons of the view (white on the darker accent), pressed chips (darker accent text):
+   small text that stays readable. The brand buttons elsewhere keep their colours. */
+.estimate-view .btn-primary {
+  border-color: var(--est-accent);
+  background: var(--est-accent);
+}
+
+.estimate-view .btn-primary:hover {
+  border-color: var(--est-accent-hover);
+  background: var(--est-accent-hover);
+}
+
+.estimate-view .chip[aria-pressed="true"] {
+  color: var(--est-accent-text);
+}
+
+/* Placeholders at full text contrast: some carry values (the dealer proposal, an estimated new price). */
+.estimate-view .input::placeholder,
+.estimate-view .chip-add::placeholder {
+  color: var(--ink-3);
+  opacity: 1;
 }
 
 .est-head {
@@ -1480,7 +1544,7 @@ select.input {
   border-style: solid;
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent-text);
+  color: var(--est-accent-text);
   font-weight: 600;
 }
 
@@ -1490,7 +1554,8 @@ select.input {
 
 /* Result column: sticky next to the inputs, scrolls on its own when it is taller than the screen.
    It ends 80px above the bottom (the view's bottom padding): at the end of the page it is then not
-   pushed up under the header. */
+   pushed up under the header. Scrolled to (phones, after an import): below the header through the
+   page's scroll-padding-top. */
 .est-result {
   position: sticky;
   top: calc(var(--header-h) + 16px);
@@ -1506,7 +1571,6 @@ select.input {
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--surface);
-  scroll-margin-top: calc(var(--header-h) + 12px);
 }
 
 .est-result-title {
@@ -1561,10 +1625,45 @@ select.input {
   display: flex;
 }
 
+/* "Händlervergütung +12.5 % angepasst ✕": the ✕ is the button (a click on the chip does the same). */
 .est-adjust {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 4px;
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent-text);
+  color: var(--est-accent-text);
+}
+
+.est-adjust-remove {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.est-adjust-remove:hover {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+/* Why a term has no price ("1 Mt.: Zielmarge zu hoch – …"), right under the table. */
+.est-row-errors {
+  display: grid;
+  gap: 2px;
+  margin-top: -4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--warn);
 }
 
 .est-table-wrap {
@@ -1646,14 +1745,19 @@ select.input {
 }
 
 .est-term[aria-pressed="true"] {
-  border-color: var(--accent);
-  background: var(--accent);
+  border-color: var(--est-accent);
+  background: var(--est-accent);
   color: var(--accent-ink);
 }
 
 .est-na {
   color: var(--ink-3);
   cursor: help;
+}
+
+/* On the tinted row the muted grey would be too faint. */
+.est-table tr.is-selected .est-na {
+  color: var(--ink-2);
 }
 
 .est-ins {
@@ -1801,6 +1905,11 @@ select.input {
   background: var(--accent-soft);
 }
 
+/* Hints on the tinted panel: the darker grey (the muted one would be too faint there). */
+.est-transfer .field-hint {
+  color: var(--ink-2);
+}
+
 .est-copy {
   display: grid;
   gap: 5px;
@@ -1855,6 +1964,11 @@ select.input {
   color: var(--danger);
 }
 
+/* Two fields side by side, one with a hint: the other one keeps its height and stays in line. */
+.est-set-row {
+  align-items: start;
+}
+
 /* Labels of different length: inputs line up at the bottom. */
 .est-set-grid {
   display: grid;
@@ -1890,7 +2004,9 @@ select.input {
   }
 }
 
-@media (max-width: 520px) {
+/* Header button: icon only where its label would reach the logo (measured: up to 580px with a
+   three-digit drafts count; 600px keeps a 16px gap to the logo). The label stays for screen readers. */
+@media (max-width: 600px) {
   .est-nav {
     width: 40px;
     padding: 0;
@@ -1904,7 +2020,9 @@ select.input {
     clip: rect(0, 0, 0, 0);
     white-space: nowrap;
   }
+}
 
+@media (max-width: 520px) {
   .est-title {
     font-size: 21px;
   }
@@ -1921,6 +2039,47 @@ select.input {
   .est-table th,
   .est-table td {
     padding: 7px 6px;
+  }
+}
+
+/* Small phones (320–360px): five-digit monthly prices still fit the table. */
+@media (max-width: 360px) {
+  .est-table {
+    font-size: 13px;
+  }
+
+  .est-table th,
+  .est-table td {
+    padding: 7px 4px;
+  }
+
+  .est-term {
+    padding: 4px 9px;
+  }
+}
+
+/* Windows contrast themes (forced colours replace backgrounds and borders): what is selected or
+   pressed keeps a mark in system colours – km and term chips, the selected row and its term, the
+   Zustand switch, the header button of the open Preisschätzung. */
+@media (forced-colors: active) {
+  .chip[aria-pressed="true"],
+  .estimate-view .chip[aria-pressed="true"],
+  .est-term[aria-pressed="true"],
+  .est-nav[aria-pressed="true"],
+  .segmented input:checked + span {
+    forced-color-adjust: none;
+    border-color: Highlight;
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  .est-table tr.is-selected {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .est-km-other.est-active {
+    border-color: Highlight;
   }
 }
 

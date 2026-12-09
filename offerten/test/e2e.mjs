@@ -11,7 +11,7 @@
 // Uses only fake data (test/fixtures/settings.fake.json, test/fixtures/pricing.fake.json and the
 // invented listings below). Never runs "playwright install".
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -81,6 +81,18 @@ const SECOND_LISTING = ["Peugeot 308 SW Muster Allure", "CHF 19'900.–", "Fahrz
 const LINK_A = "https://www.autolina.ch/vehicles/peugeot-308-muster/22";
 const LINK_B = "https://www.autolina.ch/vehicles/kia-ceed-muster/42";
 const LINK_B_HINT = Listing.hintsFromUrl(LINK_B);
+
+// Wave-2 hardening: a name with a bidi override (shown as «… CHF 9900») and a control character, a
+// link with tracking parameters, a look-alike host, a listing without a fuel line.
+const BIDI_NAME = "Seat Leon ST Muster \u202e0099 FHC\u0085";
+const TRACKED_LINK = "https://www.autoscout24.ch/de/d/seat-leon-st-muster-10000003?utm_source=alert&utm_medium=email#galerie";
+// The same link as the app keeps it (CarifyListing.cleanListingUrl): on the portals without query and #fragment.
+const TRACKED_LINK_KEPT = "https://www.autoscout24.ch/de/d/seat-leon-st-muster-10000003";
+const LOOKALIKE_HOST = "autoscout24-ch.angebot-pruefen.example";
+const LOOKALIKE_LINK = `https://${LOOKALIKE_HOST}/de/d/mazda-cx-30-muster-10000004`;
+const MAZDA_TEXT = ["Mazda CX-30 Muster", "CHF 26'400.–", "Erstzulassung", "05.2022", "Kilometer", "33'000 km", "Leistung", "186 PS", "Neupreis CHF 39'900.–"].join("\n");
+// Characters nobody sees (control, format, bidi, invisible).
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 
 // --------------------------------------------------------------------------- playwright
 
@@ -330,6 +342,37 @@ async function assertHeaderFits(page, label) {
   });
   assert.ok(logoEnd <= actionsStart, `${label}: header buttons clear of the logo (${logoEnd} > ${actionsStart})`);
   assert.ok(actionsEnd <= width, `${label}: header inside the screen (${actionsEnd} > ${width})`);
+}
+
+// WCAG contrast ratio of two computed colours ("rgb(…)" or "rgba(…)", taken as opaque).
+function contrastRatio(a, b) {
+  const lum = (color) => {
+    const [r, g, bl] = color.match(/[\d.]+/g).slice(0, 3).map((v) => {
+      const c = Number(v) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+// Contrast of an element's text (pseudo "::placeholder": its placeholder) against the first opaque
+// background behind it.
+async function textContrast(locator, pseudo) {
+  const { fg, bg } = await locator.evaluate((el, pseudoEl) => {
+    let back = "rgb(255, 255, 255)";
+    for (let e = el; e; e = e.parentElement) {
+      const c = getComputedStyle(e).backgroundColor;
+      const alpha = c.startsWith("rgba") ? Number(c.match(/[\d.]+/g)[3]) : 1;
+      if (alpha >= 1) {
+        back = c;
+        break;
+      }
+    }
+    return { fg: getComputedStyle(el, pseudoEl || null).color, bg: back };
+  }, pseudo);
+  return contrastRatio(fg, bg);
 }
 
 // Leaving the Preisschätzung empties it: no hidden labels or inputs stay behind, and the editor's
@@ -609,6 +652,8 @@ async function estimateFlow(browser, url) {
   await pickFile(page, view.getByRole("button", { name: "Werte importieren" }), PRICING_FIXTURE);
   await expectToast(page, "Kalkulation «Testwerte (erfunden)» übernommen (40 Werte) ✓");
   assert.equal(await view.locator(".est-banner").count(), 0, "banner gone after the import");
+  // VIS-4: its button went with the banner – the focus moves to the heading of the result.
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "est-result-title", "focus on the result after the import");
   assert.equal(await caption(), "Pro Monat bei 1'750 km/Monat");
   assert.ok((await transferToggle.isEnabled()) && (await copyButton.isEnabled()), "transfer and copy enabled");
   assert.equal(norm(await field("Kilometerstand").inputValue()), "48'500", "inputs kept through the re-render");
@@ -673,10 +718,15 @@ async function estimateFlow(browser, url) {
   assert.equal(await view.locator("#est-bd-title").textContent(), "Aufschlüsselung 24 Monate", "selected term kept");
   const dealerInput = view.getByLabel("Händler verlangt (CHF inkl. MwSt)");
   assert.equal(norm(await dealerInput.getAttribute("placeholder")), `Vorschlag ${grouped(proposal.dIncl)}`);
+  // VIS-9: the proposal is in the hint too, not only in the faint placeholder.
+  assert.ok(norm(await view.locator("#est-dealer-hint").textContent()).startsWith(`Leer = Vorschlag (CHF ${grouped(proposal.dIncl)}).`), "dealer hint names the proposal");
   const wish = proposal.dIncl + 60;
   await dealerInput.fill(String(wish));
   await dealerInput.press("Enter");
   assert.match(norm(await view.locator(".est-adjust").textContent()), /^Händlervergütung \+\d+(\.\d)? % angepasst ✕$/, "adjustment chip");
+  // VIS-5: its ✕ is a button with a name that says what it does.
+  assert.equal(await view.getByRole("button", { name: "Händler-Anpassung entfernen", exact: true }).count(), 1, "✕ named «Händler-Anpassung entfernen»");
+  assert.ok(norm(await view.locator("#est-dealer-hint").textContent()).startsWith(`Leer = Vorschlag (CHF ${grouped(proposal.dIncl)}).`), "the proposal stays in the hint while the wish is in the field");
   const adjusted = await estimateRows(view);
   assert.equal(adjusted.find((row) => row.term === 24).dealer, wish, "dealer compensation of the chosen row = the wish");
   for (const row of adjusted) {
@@ -811,6 +861,18 @@ async function estimateFlow(browser, url) {
   await knob.press("Enter");
   await page.waitForTimeout(200);
   assert.equal(page.url(), "https://offerten.test/", "the page stays");
+  // SEC-1: a real middle click ("open in new tab") is refused the same way: no new tab, no CSP
+  // violation, the toast explains it. The button can still be dragged.
+  await hideToast(page);
+  const tabsBefore = context.pages().length;
+  await knob.click({ button: "middle" });
+  await expectToast(page, "Nicht anklicken – in die Lesezeichenleiste ziehen.");
+  await page.waitForTimeout(300);
+  assert.equal(context.pages().length, tabsBefore, "middle click: no new tab");
+  assert.equal(page.url(), "https://offerten.test/", "middle click: the page stays");
+  assert.equal(await knob.getAttribute("draggable"), "true", "the button stays draggable");
+  // SEC-2: the guide says what the button sends.
+  assert.ok(norm(await guide.textContent()).includes("Sendet nur die Seite, auf der du klickst – Telefonnummern und E-Mails lässt der Knopf weg."), "guide: what the button sends");
   assert.deepEqual(await page.evaluate(() => window.__cspViolations), [], "bookmarklet click: no CSP violation");
 
   await collectCsp(page);
@@ -867,6 +929,8 @@ async function estimateMobileFlow(browser, url) {
   await settle(page);
   assert.equal(await view.locator("#est-notes-ps").textContent(), "= 150 PS", "kW read as PS");
   assert.match(norm(await field("Neupreis / Katalogpreis (CHF)").getAttribute("placeholder")), /^≈ [\d']+ \(geschätzt\)$/, "estimated new price as placeholder");
+  // VIS-9: … and as visible hint text (a placeholder is faint).
+  assert.match(norm(await view.locator("#est-f-newprice-hint").textContent()), /^Geschätzt: ≈ [\d']+\. Echten Neupreis eintragen/, "estimated new price in the hint");
   assert.match(norm(await view.locator(".est-readback").textContent()),
     /^Occasion · EZ 09\.2020 \(\d+\.\d J\.\) · 88'000 km · 150 PS · Elektro · CHF 24'500 · Neupreis ≈ [\d']+ \(geschätzt\)$/);
   const rows = await estimateRows(view);
@@ -1228,9 +1292,12 @@ async function estimateFixesFlow(browser, url) {
   assert.ok(await toastOnTop(), "the toast is not hidden behind the dialog's backdrop");
   assert.equal(await body.locator("#est-set-result").getAttribute("role"), "alert");
   assert.equal(await body.locator("#est-set-result").textContent(), "Unbekannte Felder: foo");
+  // VIS-4: the tab is rebuilt; the focus goes to the line with the result (not to the page).
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "est-set-result", "focus on the import result (error)");
   await pickFile(page, body.getByRole("button", { name: "Kalkulation importieren" }), PRICING_FIXTURE);
   await expectToast(page, "Kalkulation «Testwerte (erfunden)» übernommen (40 Werte) ✓");
   assert.equal(await body.locator("#est-set-result").getAttribute("role"), "status");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "est-set-result", "focus on the import result (ok)");
   // UI-7: unticked after an import: the Preisschätzung says so (no "Beispielwerte" text).
   await page.locator("#est-set-checked").uncheck();
   assert.equal(await body.locator(".est-badge").textContent(), "ungeprüft");
@@ -1292,9 +1359,436 @@ async function estimateFixesFlow(browser, url) {
   assert.deepEqual(problems.console.slice(seen.console), [], "Preisschätzung fixes: no console errors");
 }
 
+// Wave-2 regressions (logic): the skip link, focus after the import, hidden characters in the name,
+// links (tracking parameters, other hosts), #preis= without a car, short first registrations, the
+// link of the next car after a dealer wish, a damaged stored state, row errors under the table. Own
+// context (adds an offer).
+async function estimateHardeningFlow(browser, url) {
+  const seen = { console: problems.console.length, csp: problems.csp.length };
+  const { context, page } = await newPage(browser, { viewport: { width: 1440, height: 1000 } });
+  // Keeps file choosers intercepted from the start: a key press (unlike a click) opens one at once,
+  // before a listener added just then would be in place.
+  page.on("filechooser", () => {});
+  await page.goto(url);
+  await page.waitForSelector("body[data-ready]");
+  await pickFile(page, page.locator("#banner-import"), SETTINGS_FIXTURE);
+  await page.waitForSelector("#setup-banner", { state: "hidden" });
+
+  const view = page.locator("#estimate-view");
+  const field = (label) => view.getByLabel(label, { exact: true });
+  const dealer = view.getByLabel("Händler verlangt (CHF inkl. MwSt)");
+  const stored = async () => {
+    await page.waitForTimeout(350); // debounced save
+    return page.evaluate(() => JSON.parse(localStorage.getItem("carify.offerten.estimate")));
+  };
+  const paste = async (text) => {
+    await view.getByLabel("Inserat einfügen").fill(text);
+    await view.getByRole("button", { name: "Übernehmen", exact: true }).click();
+  };
+  const type = async (input, text) => {
+    await input.fill(text);
+    await input.press("Tab");
+  };
+  const hashImport = async (data) => {
+    await hideToast(page);
+    await page.evaluate((hash) => {
+      location.hash = hash;
+    }, `#preis=${Listing.encodePayload(data)}`);
+  };
+  const setWish = async (plus) => {
+    await settle(page); // the result (and the proposal in the placeholder) follows typing after a pause
+    const proposal = Number(norm(await dealer.getAttribute("placeholder")).replace(/\D/g, ""));
+    await dealer.fill(String(proposal + plus));
+    await dealer.press("Enter");
+    await page.waitForTimeout(100);
+  };
+
+  // VIS-11: while the Preisschätzung is open, the skip link leads to its heading (no #… in the URL).
+  await page.locator("#estimate-button").click();
+  const skip = page.locator(".skip-link");
+  assert.equal(await skip.textContent(), "Zum Inhalt springen");
+  await skip.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "est-title", "skip link → heading of the Preisschätzung");
+  assert.equal(await page.evaluate(() => location.hash), "", "skip link: no #… in the address");
+
+  // NEW-ui-spec-1: the calculation imported with the keyboard – the banner and its button go, the
+  // focus lands on the heading of the result (next stop: the first term of the table).
+  await view.getByRole("button", { name: "Werte importieren" }).focus();
+  const chooser = page.waitForEvent("filechooser");
+  await page.keyboard.press("Enter");
+  await (await chooser).setFiles(PRICING_FIXTURE);
+  await expectToast(page, "Kalkulation «Testwerte (erfunden)» übernommen (40 Werte) ✓");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "est-result-title", "keyboard import: focus on the result");
+
+  // SEC-3: hidden characters (bidi override, controls) leave the name at once, typed or imported.
+  const title = field("Bezeichnung");
+  await title.fill("Audi A4 Muster \u202e0099 FHC\u200b");
+  assert.equal(await title.inputValue(), "Audi A4 Muster 0099 FHC", "typed: hidden characters dropped in the field");
+  assert.equal((await stored()).vehicle.title, "Audi A4 Muster 0099 FHC");
+  // SEC-4: a link with tracking parameters and a #fragment is kept without them (cleanListingUrl).
+  await hashImport({ v: 1, url: TRACKED_LINK, ld: [{ "@type": "Car", name: BIDI_NAME, offers: { price: "24900", priceCurrency: "CHF" } }], text: "Erstzulassung\n04.2022\nKilometer\n38'000 km\nVerkäufer: Muster Testmann" });
+  await expectToast(page, "Inserat übernommen – kurz prüfen.");
+  const imported = await title.inputValue();
+  assert.ok(imported.includes("Seat Leon ST Muster") && !HIDDEN.test(imported), `imported name without hidden characters («${imported}»)`);
+  assert.equal(await field("Link zum Inserat").inputValue(), TRACKED_LINK_KEPT, "link without query and #fragment");
+  assert.equal(await view.locator("#est-notes-url").textContent(), "", "AutoScout24 link: no host note");
+  await view.locator("#est-transfer-toggle").click();
+  await view.getByRole("button", { name: "Neue Offerte" }).click();
+  await expectToast(page, "Offerte erstellt – Kunde ergänzen, Preise prüfen.");
+  await settle(page); // debounced save of the new offer
+  assert.equal(await skip.getAttribute("href"), "#editor", "back in the editor: the skip link leads to the form again");
+  assert.equal(await skip.textContent(), "Zum Formular springen");
+  const offerCar = await page.evaluate(() => JSON.parse(localStorage.getItem("carify.offerten.docs"))[0].offer.vehicles[0]);
+  assert.ok(offerCar.model.includes("Seat Leon ST Muster") && !HIDDEN.test(offerCar.model), `offer: name without hidden characters («${offerCar.model}»)`);
+  assert.equal(offerCar.link, TRACKED_LINK_KEPT, "offer: the kept link");
+  // SEC-2: the text that came with #preis= is read, never stored (neither in the estimate nor in the offer).
+  const storage = await page.evaluate(() => Object.keys(localStorage).map((key) => localStorage.getItem(key)).join("\n"));
+  assert.ok(!storage.includes("Testmann"), "the listing text of #preis= is never stored");
+  await page.locator("#estimate-button").click();
+
+  // SEC-8: a link to another host is kept, but marked under the field and named in the read-back line.
+  await hashImport({ v: 1, url: LOOKALIKE_LINK, text: MAZDA_TEXT });
+  await expectToast(page, "Inserat übernommen – kurz prüfen.");
+  assert.equal(norm(await view.locator("#est-notes-url").textContent()), "Link führt nicht zu AutoScout24 oder Autolina – bitte prüfen.");
+  assert.ok(norm(await view.locator(".est-readback").textContent()).endsWith(`· Link: ${LOOKALIKE_HOST}`), "host in the read-back line");
+  await type(field("Link zum Inserat"), LINK_A);
+  await settle(page); // the result follows typing after a short pause
+  assert.equal(await view.locator("#est-notes-url").textContent(), "", "Autolina link: note gone");
+  assert.ok(!norm(await view.locator(".est-readback").textContent()).includes("Link:"), "Autolina link: no host in the read-back line");
+  // SEC-4, typed: once the field is left it shows the link as kept – without tracking and #fragment;
+  // another site keeps its own query (e.g. the listing id) minus the tracking parameters.
+  await type(field("Link zum Inserat"), `${LINK_A}?utm_source=newsletter&utm_medium=email#bilder`);
+  assert.equal(await field("Link zum Inserat").inputValue(), LINK_A, "typed: the field shows the kept link");
+  assert.equal((await stored()).vehicle.url, LINK_A);
+  await type(field("Link zum Inserat"), `${LOOKALIKE_LINK}?id=77&utm_campaign=x&fbclid=abc#top`);
+  assert.equal(await field("Link zum Inserat").inputValue(), `${LOOKALIKE_LINK}?id=77`, "other site: own query kept, tracking gone");
+  assert.equal((await stored()).vehicle.url, `${LOOKALIKE_LINK}?id=77`);
+  await type(field("Link zum Inserat"), LINK_A);
+
+  // SEC-7: #preis= without a car (no price, no name) changes nothing – car and dealer wish stay.
+  await setWish(40);
+  assert.equal(await view.locator(".est-adjust").count(), 1);
+  const before = await stored();
+  await hashImport({ v: 1 });
+  await expectToast(page, "Inserat-Daten konnten nicht gelesen werden.");
+  await hashImport({ v: 1, url: "https://www.example.org/ratgeber/autokauf" });
+  await expectToast(page, "Inserat-Daten konnten nicht gelesen werden.");
+  assert.equal(await page.evaluate(() => location.hash), "");
+  assert.deepEqual(await stored(), before, "estimate unchanged (car and dealer wish)");
+  assert.equal(await view.locator(".est-adjust").count(), 1, "dealer wish still shown");
+
+  // NEW-ui-spec-2: first registration as MM.JJ / M.JJ (up to next year → 20JJ, later → 19JJ).
+  const reg = field("Erstzulassung");
+  await type(reg, "06.24");
+  assert.equal(await reg.inputValue(), "06.2024", "06.24 is read as 06.2024 – and shown so");
+  assert.equal((await stored()).vehicle.firstReg, "2024-06");
+  await type(reg, "3.99");
+  assert.equal((await stored()).vehicle.firstReg, "1999-03", "3.99 → 1999");
+  assert.equal(await reg.getAttribute("aria-invalid"), null);
+  await type(reg, "05.2022");
+
+  // NEW-numbers-1: a car typed without a link, with a dealer wish; then the link of another listing.
+  // OK = next car: fields and wish go (and the status says so). Cancel = same car: all stays.
+  await view.getByRole("button", { name: "Leeren", exact: true }).click();
+  await type(title, "Musterwagen Kompakt 1.5 Muster");
+  await type(field("Preis im Inserat (CHF, inkl. MwSt)"), "34'900");
+  await type(field("Kilometerstand"), "28'400");
+  await setWish(30);
+  assert.equal((await stored()).vehicle.url, "");
+  const asked = page.waitForEvent("dialog", { timeout: 5000 });
+  await paste(LINK_B);
+  assert.equal((await asked).message(), "Neues Inserat – Felder vom vorherigen Auto leeren?");
+  await page.waitForFunction(() => document.querySelector("#est-paste-status").textContent.startsWith("✓ Link gespeichert."));
+  let state = await stored();
+  assert.equal(state.dealerRequest, null, "OK: the wish of the previous car is gone");
+  assert.equal(state.vehicle.price, null, "OK: fields emptied");
+  assert.equal(await view.locator(".est-adjust").count(), 0);
+  assert.ok(norm(await view.locator("#est-paste-status").textContent()).includes("Händler-Wunsch vom vorherigen Auto entfernt."), "status names the removed wish");
+  await type(field("Preis im Inserat (CHF, inkl. MwSt)"), "21'900");
+  await setWish(30);
+  page.removeAllListeners("dialog");
+  page.once("dialog", (d) => d.dismiss());
+  // (pasted with tracking parameters and a #fragment: kept without them, SEC-4)
+  await paste(`${LINK_A}?utm_source=alert&utm_medium=email#bilder`);
+  await page.waitForFunction(() => document.querySelector("#est-paste-status").textContent.startsWith("✓ Link gespeichert."));
+  page.on("dialog", (d) => d.accept());
+  state = await stored();
+  assert.ok(state.dealerRequest && state.vehicle.price === 21900 && state.vehicle.url === LINK_A, "Cancel: same car – fields, wish and the new link (without tracking)");
+  assert.equal(await view.locator(".est-adjust").count(), 1);
+
+  // SEC-6: a damaged stored state (1000 km packages, 30 terms, 50 km/month) falls back to defaults.
+  await page.evaluate(() => {
+    const data = JSON.parse(localStorage.getItem("carify.offerten.estimate"));
+    data.transferKms = Array.from({ length: 1000 }, (_, i) => 100 + i);
+    data.terms = Array.from({ length: 30 }, (_, i) => i + 1);
+    data.kmPerMonth = 50;
+    localStorage.setItem("carify.offerten.estimate", JSON.stringify(data));
+  });
+  await page.reload();
+  await page.waitForSelector("body[data-ready]");
+  await page.locator("#estimate-button").click();
+  assert.deepEqual((await estimateRows(view)).map((row) => row.term), [3, 6, 12, 24, 36], "default terms instead of 30");
+  assert.equal(norm(await view.locator(".est-table caption").textContent()), "Pro Monat bei 1'750 km/Monat", "default km instead of 50");
+  await view.locator("#est-transfer-toggle").click();
+  const pressed = await view.locator("#est-transfer .chip[aria-pressed=true]").allTextContents();
+  assert.deepEqual(pressed.map(norm), ["1'750"], "one km package for the offer instead of 1000");
+  await view.locator("#est-transfer-toggle").click();
+
+  // VIS-12: number and unit stay together where a line may wrap.
+  assert.ok((await view.locator("#est-paste-hint").textContent()).includes("(Mac:\u00a0⌘)"), "«(Mac: ⌘)» unbreakable");
+  assert.match(await view.locator(".est-bd-context").textContent(), /\([+−]?\d+\u00a0%\)$/, "«(−11 %)» unbreakable");
+
+  // VIS-10 / VIS-14: settings rows line up; a term without a price says why, under the table.
+  await page.click("#settings-button");
+  await page.locator("#settings-tabs button", { hasText: "Preisschätzung" }).click();
+  const body = page.locator("#settings-body");
+  const rows = await body.locator(".est-set-row").evaluateAll((list) => list.map((row) => [...row.querySelectorAll("input")].map((input) => Math.round(input.getBoundingClientRect().top))));
+  for (const tops of rows) assert.ok(tops.length < 2 || tops.every((top) => top === tops[0]), `settings row inputs in line (${tops})`);
+  await body.getByLabel("Zuschlag günstige Autos: + %-Punkte").fill("60");
+  await body.getByLabel("… für Autos unter CHF").fill("10000000");
+  await page.locator("#settings-dialog .dialog-head button").click();
+  await page.waitForTimeout(200);
+  await view.locator("#est-term-1").click();
+  const errorRows = await view.locator(".est-table tbody tr").evaluateAll((trs) => trs
+    .map((tr) => ({ term: tr.querySelector("th").textContent, error: tr.querySelector(".est-na")?.title || "" }))
+    .filter((row) => row.error && row.error !== "Keine Angabe"));
+  assert.ok(errorRows.length > 0, "settings give rows without a price");
+  const byError = new Map();
+  for (const row of errorRows) byError.set(row.error, [...(byError.get(row.error) || []), row.term]);
+  assert.deepEqual(await view.locator("#est-row-errors p").allTextContents(), [...byError].map(([error, terms]) => `${terms.join(", ")}: ${error}`), "the reason under the table");
+  await view.locator(`#est-row-${parseInt(errorRows[0].term, 10)}`).click();
+  assert.ok(await textContrast(view.locator(".est-table tr.is-selected .est-na").first()) >= 4.5, "«–» in the selected row readable");
+
+  await collectCsp(page);
+  await context.close();
+  assert.deepEqual(problems.csp.slice(seen.csp), [], "Preisschätzung hardening: no CSP violations");
+  assert.deepEqual(problems.console.slice(seen.console), [], "Preisschätzung hardening: no console errors");
+}
+
+// Wave-2 layout checks: actions visible without scrolling on laptop screens, focus never under the
+// sticky header, Windows contrast themes, readable accents and placeholders, the header with a
+// two-digit drafts count, big prices on a 320px phone, and #preis= leaving the address bar before
+// slow web fonts are loaded.
+async function estimateLayoutFlow(browser, url) {
+  const seen = { console: problems.console.length, csp: problems.csp.length };
+  const setup = async (page) => {
+    await page.goto(url);
+    await page.waitForSelector("body[data-ready]");
+    await pickFile(page, page.locator("#banner-import"), SETTINGS_FIXTURE);
+    await page.waitForSelector("#setup-banner", { state: "hidden" });
+    await page.locator("#estimate-button").click();
+    const view = page.locator("#estimate-view");
+    await pickFile(page, view.getByRole("button", { name: "Werte importieren" }), PRICING_FIXTURE);
+    await expectToast(page, "Kalkulation «Testwerte (erfunden)» übernommen (40 Werte) ✓");
+    await view.getByLabel("Inserat einfügen").fill(LISTING_TEXT);
+    await view.getByRole("button", { name: "Übernehmen", exact: true }).click();
+    await hideToast(page);
+    return view;
+  };
+
+  {
+    const { context, page } = await newPage(browser, { viewport: { width: 1366, height: 768 } });
+    const view = await setup(page);
+
+    // VIS-2: «In Offerte übernehmen…» and «Händler-Vorschlag kopieren» right under the table: visible
+    // without scrolling (window and result column) at 1366×768 and 1920×1080.
+    for (const [width, height] of [[1366, 768], [1920, 1080]]) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await view.locator("#est-result").evaluate((el) => el.scrollTo(0, 0));
+      const shown = await page.evaluate(() => {
+        const column = document.querySelector("#est-result").getBoundingClientRect();
+        return ["#est-transfer-toggle", "#est-copy-button"].map((sel) => {
+          const r = document.querySelector(sel).getBoundingClientRect();
+          return `${sel} ${r.top >= Math.max(0, column.top) && r.bottom <= Math.min(innerHeight, column.bottom) ? "visible" : `hidden (${Math.round(r.top)}–${Math.round(r.bottom)})`}`;
+        });
+      });
+      assert.deepEqual(shown, ["#est-transfer-toggle visible", "#est-copy-button visible"], `actions without scrolling at ${width}×${height}`);
+    }
+    // The transfer panel opens below the actions.
+    await view.locator("#est-transfer-toggle").click();
+    const below = await page.evaluate(() => document.querySelector("#est-transfer").getBoundingClientRect().top >= document.querySelector("#est-copy-button").getBoundingClientRect().bottom);
+    assert.ok(below, "transfer panel below the actions");
+
+    // VIS-7 / VIS-8 (light): white on the accent and accent text on its soft tone at least 4.5:1.
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await view.locator("#est-km-1750").click(); // the pointer leaves the transfer button (no hover state)
+    const pairs = [
+      ["selected term", view.locator("#est-row-12")],
+      ["«In Offerte übernehmen…»", view.locator("#est-transfer-toggle")],
+      ["pressed km chip", view.locator("#est-km-1750")],
+      ["pressed term chip", view.locator("#est-term-12")],
+      ["transfer: pressed km", view.locator("#est-tr-1750")],
+      ["transfer: hint", view.locator("#est-transfer .field-hint").first()],
+      ["transfer: «Neue Offerte»", view.getByRole("button", { name: "Neue Offerte" })],
+      ["header button pressed", page.locator("#estimate-button .btn-label")],
+    ];
+    const dealer = view.getByLabel("Händler verlangt (CHF inkl. MwSt)");
+    for (const [label, locator] of pairs) {
+      const ratio = await textContrast(locator);
+      assert.ok(ratio >= 4.5, `${label}: contrast ${ratio.toFixed(2)} ≥ 4.5`);
+    }
+    const proposal = Number(norm(await dealer.getAttribute("placeholder")).replace(/\D/g, ""));
+    await dealer.fill(String(proposal + 70));
+    await dealer.press("Enter");
+    assert.ok(await textContrast(view.locator(".est-adjust")) >= 4.5, "adjustment chip readable");
+    await view.locator("#est-transfer-toggle").click();
+
+    // VIS-6: Windows contrast themes – pressed and selected states keep a visible mark.
+    await page.emulateMedia({ forcedColors: "active" });
+    const forced = await page.evaluate(() => {
+      const look = (sel) => {
+        const c = getComputedStyle(document.querySelector(sel));
+        return `${c.backgroundColor} ${c.borderTopColor} ${c.color}`;
+      };
+      return {
+        km: [look("#est-km-1750"), look("#est-km-1000")],
+        term: [look("#est-term-12"), look("#est-term-18")],
+        pill: [look("#est-row-12"), look("#est-row-6")],
+        zustand: [look("#est-condition-used + span"), look("#est-condition-new + span")],
+        header: [look("#estimate-button"), look("#drafts-button")],
+        row: getComputedStyle(document.querySelector(".est-table tr.is-selected")).outlineStyle,
+      };
+    });
+    for (const key of ["km", "term", "pill", "zustand", "header"]) assert.notEqual(forced[key][0], forced[key][1], `forced colours: ${key} selected ≠ not selected`);
+    assert.equal(forced.row, "solid", "forced colours: the selected row is outlined");
+    await page.emulateMedia({ forcedColors: "none" });
+
+    // VIS-3: Shift+Tab back to the header – no focused control ends up under the sticky header.
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await view.locator("#est-copy-button").focus();
+    for (let i = 0; i < 80; i += 1) {
+      await page.keyboard.press("Shift+Tab");
+      const focused = await page.evaluate(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body) return null;
+        if (el.closest(".app-header")) return { header: true };
+        return { name: el.id || el.textContent.trim().slice(0, 30), top: el.getBoundingClientRect().top, below: document.querySelector(".app-header").getBoundingClientRect().bottom };
+      });
+      if (focused?.header) break;
+      if (focused) assert.ok(focused.top >= focused.below, `Shift+Tab: «${focused.name}» under the header (${focused.top} < ${focused.below})`);
+    }
+
+    // VIS-1: the labelled header button never reaches the logo – 521 to 620px with a two-digit
+    // drafts count, in the editor and in the Preisschätzung.
+    await page.evaluate(() => {
+      const docs = JSON.parse(localStorage.getItem("carify.offerten.docs"));
+      while (docs.length < 12) docs.push({ ...JSON.parse(JSON.stringify(docs[0])), id: `muster-entwurf-${docs.length}` });
+      localStorage.setItem("carify.offerten.docs", JSON.stringify(docs));
+    });
+    await page.reload();
+    await page.waitForSelector("body[data-ready]");
+    assert.equal(await page.locator("#drafts-count").textContent(), "12");
+    for (const where of ["editor", "Preisschätzung"]) {
+      if (where === "Preisschätzung") await page.locator("#estimate-button").click();
+      for (let width = 521; width <= 620; width += 1) {
+        await page.setViewportSize({ width, height: 700 });
+        await assertHeaderFits(page, `header (${where}, 12 drafts) at ${width}px`);
+      }
+    }
+    await collectCsp(page);
+    await context.close();
+  }
+
+  // VIS-9: placeholders in dark mode at least 4.5:1 (some carry values).
+  {
+    const { context, page } = await newPage(browser, { viewport: { width: 1280, height: 900 }, colorScheme: "dark" });
+    const view = await setup(page);
+    for (const sel of ["#est-paste", "#est-f-dealer", "#est-km-other", "#est-f-url"]) {
+      const ratio = await textContrast(view.locator(sel), "::placeholder");
+      assert.ok(ratio >= 4.5, `dark placeholder ${sel}: ${ratio.toFixed(2)} ≥ 4.5`);
+    }
+    await collectCsp(page);
+    await context.close();
+  }
+
+  // VIS-13: a 320px phone, a car with five-digit monthly prices: the table still fits.
+  {
+    const { context, page } = await newPage(browser, { viewport: { width: 320, height: 640 }, isMobile: true, hasTouch: true });
+    const view = await setup(page);
+    await view.getByLabel("Preis im Inserat (CHF, inkl. MwSt)").fill("1'234'567");
+    await view.getByLabel("Neupreis / Katalogpreis (CHF)").fill("1'500'000");
+    await view.getByLabel("Neupreis / Katalogpreis (CHF)").press("Enter");
+    const rows = await estimateRows(view);
+    assert.ok(rows.some((row) => row.price >= 10000), "five-digit monthly prices");
+    const fit = await view.locator(".est-table-wrap").evaluate((el) => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }));
+    assert.ok(fit.scrollWidth <= fit.clientWidth, `table fits at 320px with big prices (${fit.scrollWidth} > ${fit.clientWidth})`);
+    await assertNoHorizontalScroll(page, "320px with big prices");
+    // SEC-9: an import error names a long key cut to 40 characters – on a 320px phone the toast wraps
+    // it instead of letting it run past the screen.
+    await page.click("#settings-button");
+    await page.locator("#settings-tabs button", { hasText: "Preisschätzung" }).click();
+    const longKey = { name: "datei.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({ schema: "carify-preisschaetzung/1", ["k".repeat(5000)]: 1 })) };
+    await pickFile(page, page.locator("#settings-body").getByRole("button", { name: "Kalkulation importieren" }), longKey);
+    await expectToast(page, `Unbekannte Felder: ${"k".repeat(39)}…`);
+    const toastFit = await page.locator("#toast").evaluate((el) => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, right: Math.round(el.getBoundingClientRect().right) }));
+    assert.ok(toastFit.scrollWidth <= toastFit.clientWidth && toastFit.right <= 320, `the toast wraps a long name at 320px (${JSON.stringify(toastFit)})`);
+    await collectCsp(page);
+    await context.close();
+  }
+
+  // SEC-5: #preis= leaves the address bar before anything waits for the web fonts, and slow fonts
+  // (here 4 s) do not hold up the import.
+  {
+    const { context, page } = await newPage(browser, { viewport: { width: 1280, height: 900 } });
+    await context.route("**/fonts/**", async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+      await route.continue().catch(() => {});
+    });
+    await context.addInitScript(() => {
+      if (location.protocol !== "http:") return;
+      window.__hashAtStart = null;
+      document.addEventListener("DOMContentLoaded", () => {
+        window.__hashAtStart = location.hash;
+      });
+    });
+    const started = Date.now();
+    await page.goto(`${url}#preis=${HASH_PAYLOAD}`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector("body[data-ready]", { timeout: 3500 });
+    const readyAfter = Date.now() - started;
+    assert.equal(await page.evaluate(() => window.__hashAtStart), "", "hash gone when the page is parsed (before ready)");
+    assert.ok(readyAfter < 3500, `ready before the fonts (${readyAfter} ms)`);
+    await expectToast(page, "Inserat übernommen – kurz prüfen.");
+    assert.equal(await page.locator("#est-f-title").inputValue(), HASH_TITLE, "the listing is imported");
+    assert.equal(await page.evaluate(() => location.hash), "");
+    await page.evaluate(() => document.fonts.ready.then(() => true)); // let the delayed fonts arrive before closing
+    await collectCsp(page);
+    await context.close();
+  }
+
+  assert.deepEqual(problems.csp.slice(seen.csp), [], "Preisschätzung layout: no CSP violations");
+  assert.deepEqual(problems.console.slice(seen.console), [], "Preisschätzung layout: no console errors");
+}
+
+// SEC-10: calculation, settings, design and drafts files stay out of git in every folder and the
+// usual spellings – the test fixtures do not. Skipped without git (e.g. an exported copy).
+function gitignoreCheck() {
+  const git = (args, cwd) => spawnSync("git", args, { cwd, encoding: "utf8" });
+  if (git(["rev-parse", "--is-inside-work-tree"], root).stdout?.trim() !== "true") {
+    console.log("gitignore check skipped (no git work tree)");
+    return;
+  }
+  const top = git(["rev-parse", "--show-toplevel"], root).stdout.trim();
+  const app = path.relative(top, root); // this app's folder in the repository ("" at the top)
+  const ignored = (file) => git(["check-ignore", "--no-index", "-q", file], top).status === 0;
+  const inApp = (file) => path.posix.join(app.split(path.sep).join("/"), file);
+  const privateFiles = [
+    "carify-preisschaetzung.json", "andere-app/daten/carify-preisschaetzung.json", inApp("carify-preisschaetzung-2026-12-08.json"),
+    inApp("Carify-Preisschaetzung.json"), "CARIFY-PREISSCHAETZUNG.JSON", "carify-preisschätzung.json", inApp("Carify-Preisschätzung (1).json"),
+    "carify-einstellungen.json", "Carify-Einstellungen.json", "carify-design.json", "carify-entwuerfe.json", "carify-entwürfe.json", "firma.local.json",
+  ];
+  for (const file of privateFiles) assert.ok(ignored(file), `.gitignore: «${file}» is ignored`);
+  for (const file of ["test/fixtures/pricing.fake.json", "test/fixtures/settings.fake.json", "public/lib/pricing.js"].map(inApp)) {
+    assert.ok(!ignored(file), `.gitignore: «${file}» is not ignored`);
+  }
+}
+
 // --------------------------------------------------------------------------- main
 
 await mkdir(screenshotDir, { recursive: true });
+gitignoreCheck();
 const { chromium } = await loadPlaywright();
 const server = await startServer();
 const browser = await launch(chromium);
@@ -1304,6 +1798,8 @@ try {
   await estimateFlow(browser, server.url);
   await estimateMobileFlow(browser, server.url);
   await estimateFixesFlow(browser, server.url);
+  await estimateHardeningFlow(browser, server.url);
+  await estimateLayoutFlow(browser, server.url);
   assert.deepEqual(problems.csp, [], "no CSP violations");
   assert.deepEqual(problems.console, [], "no console errors");
   console.log(`e2e ok – screenshots and PDFs in ${screenshotDir}`);

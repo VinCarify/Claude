@@ -3,7 +3,8 @@
 // ("#preis=<base64url(JSON)>") or from the listing link itself (hints only).
 // The portals block server-side fetching, so the data is always read in the user's own browser.
 // Pure functions without DOM access or dependencies (see test/listing.test.mjs).
-// All input is untrusted: values are typed and length-limited, and nothing here throws.
+// All input is untrusted: values are typed and length-limited, hidden characters are removed from
+// every returned string, and nothing here throws.
 
 "use strict";
 
@@ -40,12 +41,17 @@ globalThis.CarifyListing = (function () {
     return last >= 0xd800 && last <= 0xdbff ? out.slice(0, -1) : out;
   }
 
-  // Special spaces → " ", typographic apostrophes → "'", invisible characters removed.
+  // C0 and C1 controls (but not tab, the line breaks, vertical tab, form feed and NEL, which split lines
+  // or become spaces), format, bidi and other invisible characters (Unicode Cf and
+  // Default_Ignorable_Code_Point) and lone surrogates: the characters safeUrl rejects in links.
+  const HIDDEN = /[\u0000-\u0008\u000e-\u001f\u007f-\u0084\u0086-\u009f\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/gu;
+
+  // Hidden characters removed, special spaces → " ", typographic apostrophes → "'".
   function clean(s) {
     return s
-      .replace(/[\u200b-\u200d\u2060\ufeff\u00ad]/g, "")
-      .replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\t\v\f]/g, " ")
-      .replace(/[\u2018\u2019\u201b\u2032\u00b4`]/g, "'");
+      .replace(HIDDEN, "")
+      .replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\t\v\f\u0085]/g, " ")
+      .replace(/[‘’‛′´`]/g, "'");
   }
 
   // One trimmed line of at most `max` characters from untrusted data ("" for non-strings).
@@ -66,6 +72,33 @@ globalThis.CarifyListing = (function () {
     if (s.length > MAX_URL || URL_UNSAFE.test(s)) return "";
     if (!/^https:\/\/[a-z0-9.-]{1,253}(?::\d{1,5})?(?:[/?#]|$)/i.test(s)) return "";
     return "https://" + s.slice(8);
+  }
+
+  // The listing link as it may go into offers and the dealer text: safeUrl, never a #fragment. On
+  // AutoScout24 and Autolina (with or without www) the listing id is in the path, so the whole query goes.
+  // Other hosts keep their query without tracking, referral and session parameters (utm_*, fbclid, gclid,
+  // mc_*, ref, sid, session or token names) and without ";jsessionid=…" in the path.
+  const PORTAL_HOSTS = new Set(["autoscout24.ch", "www.autoscout24.ch", "autolina.ch", "www.autolina.ch"]);
+  const TRACKING_PARAM =
+    /^(?:utm_|mc_)|^(?:fbclid|gclid|gclsrc|dclid|gbraid|wbraid|msclkid|yclid|igshid|twclid|ttclid|_ga|_gl|_hsenc|_hsmi|mkt_tok|ref|ref_?src|referrer|referer|sid|ssid)$|sess|token|_sid$/;
+
+  function paramName(pair) {
+    const name = pair.split("=")[0];
+    try {
+      return decodeURIComponent(name.replace(/\+/g, " ")).toLowerCase();
+    } catch (err) {
+      return name.toLowerCase();
+    }
+  }
+
+  function cleanListingUrl(v) {
+    const u = safeUrl(v);
+    const m = u ? /^https:\/\/([a-z0-9.-]+)(:\d+)?([^?#]*)(?:\?([^#]*))?/i.exec(u) : null;
+    if (!m) return "";
+    const host = m[1].toLowerCase();
+    const path = m[3].replace(/;jsessionid=[^/;]*/gi, "");
+    const kept = PORTAL_HOSTS.has(host) || !m[4] ? [] : m[4].split("&").filter((pair) => pair && !TRACKING_PARAM.test(paramName(pair)));
+    return "https://" + host + (m[2] || "") + path + (kept.length ? "?" + kept.join("&") : "");
   }
 
   // ---------------------------------------------------------------------------
@@ -116,7 +149,7 @@ globalThis.CarifyListing = (function () {
     const start = low[end] === " " ? end + 1 : end;
     let i = start;
     while (i < low.length && i - start < 12 && isLetter(low[i])) i += 1;
-    return { word: low.slice(start, i), next: low[i] };
+    return { word: low.slice(start, i), next: low[i], end: i };
   }
 
   // Currency mark right before or after an amount: "CHF 41'900", "Fr. 64 900.-", "41'900.– CHF".
@@ -132,11 +165,30 @@ globalThis.CarifyListing = (function () {
     return findNumber(low, (t) => t.value >= min && nearCurrency(low, t));
   }
 
+  // The first few amounts next to CHF/Fr. on a line, from index `from` on.
+  function currencyAmounts(low, from) {
+    const out = [];
+    if (!low.includes("chf") && !low.includes("fr")) return out;
+    for (let i = from; i < low.length && out.length < 6; ) {
+      if (!isDigit(low, i)) {
+        i += 1;
+        continue;
+      }
+      const t = readNumber(low, i);
+      if (nearCurrency(low, t)) out.push(t);
+      i = t.end;
+    }
+    return out;
+  }
+
   const KM_UNITS = new Set(["km", "kilometer", "kilometre", "kilometres", "kilomètres", "chilometri"]);
 
+  // A km unit right after the number, not "km/h". A written-out unit followed by a number is the next
+  // label of a table row: in "2022 Kilometer 48'500" the 2022 is no mileage.
   function isKm(low, t) {
     const unit = unitAfter(low, t.end);
-    return KM_UNITS.has(unit.word) && unit.next !== "/";
+    if (!KM_UNITS.has(unit.word) || unit.next === "/") return false;
+    return unit.word === "km" || !/^[\s:]{0,2}\d/.test(low.slice(unit.end, unit.end + 3));
   }
 
   // Numbers or plain numeric strings ("47900", "47'900", "47900.00") from untrusted data.
@@ -277,21 +329,25 @@ globalThis.CarifyListing = (function () {
 
   // Canonical name first, then lower-case aliases. Matched at the start of a line, any case.
   const BRANDS = [
-    ["Abarth"], ["Aiways"], ["Alfa Romeo", "alfa", "alfa-romeo"], ["Alpine"], ["Aston Martin", "aston-martin"],
-    ["Audi"], ["Bentley"], ["BMW"], ["Bugatti"], ["BYD"], ["Cadillac"], ["Chevrolet"], ["Chrysler"],
-    ["Citroën", "citroen"], ["Cupra"], ["Dacia"], ["Daihatsu"], ["Dodge"], ["DS", "ds automobiles"],
-    ["Ferrari"], ["Fiat"], ["Fisker"], ["Ford"], ["Genesis"], ["GWM"], ["Honda"], ["Hongqi"], ["Hyundai"],
-    ["Infiniti"], ["Ineos"], ["Isuzu"], ["Iveco"], ["Jaguar"], ["Jeep"], ["KGM", "kgm mobility"], ["Kia"],
-    ["Lamborghini"], ["Lancia"], ["Land Rover", "land-rover"], ["Leapmotor"], ["Lexus"], ["Lotus"], ["Lucid"],
-    ["Lynk & Co", "lynk&co", "lynk co", "lynk-co"], ["Maserati"], ["Maxus"], ["Mazda"], ["McLaren"],
-    ["Mercedes-Benz", "mercedes benz", "mercedes", "merc"], ["MG"], ["Microlino"], ["Mini"], ["Mitsubishi"],
-    ["Morgan"], ["NIO"], ["Nissan"], ["Opel"], ["ORA", "gwm ora"], ["Peugeot"], ["Polestar"], ["Porsche"],
-    ["Ram"], ["Renault"], ["Rolls-Royce", "rolls royce"], ["Saab"], ["Seat"], ["Seres"], ["Skoda", "škoda"],
-    ["Smart"], ["SsangYong", "ssang yong"], ["Subaru"], ["Suzuki"], ["Tesla"], ["Toyota"],
-    ["Volkswagen", "vw"], ["Volvo"], ["XPENG", "xpeng motors"], ["Zeekr"],
+    ["Abarth"], ["Aiways"], ["Aixam"], ["Alfa Romeo", "alfa", "alfa-romeo"], ["Alpina", "bmw alpina", "bmw-alpina"], ["Alpine"],
+    ["Aston Martin", "aston-martin"], ["Audi"], ["Bentley"], ["BMW"], ["Bugatti"], ["Buick"], ["BYD"], ["Cadillac"], ["Caterham"],
+    ["Chery"], ["Chevrolet"], ["Chrysler"], ["Citroën", "citroen"], ["Cupra"], ["Dacia"], ["Daewoo"], ["Daihatsu"], ["Dodge"],
+    ["Dongfeng"], ["Donkervoort"], ["DS", "ds automobiles"], ["Ferrari"], ["Fiat"], ["Fisker"], ["Ford"], ["Genesis"], ["GMC"],
+    ["GWM"], ["Honda"], ["Hongqi"], ["Hummer"], ["Hyundai"], ["Infiniti"], ["Ineos"], ["Isuzu"], ["Iveco"], ["Jaecoo"], ["Jaguar"],
+    ["Jeep"], ["KGM", "kgm mobility"], ["Kia"], ["Koenigsegg"], ["Lada"], ["Lamborghini"], ["Lancia"], ["Land Rover", "land-rover"],
+    ["Leapmotor"], ["Lexus"], ["Ligier"], ["Lincoln"], ["Lotus"], ["Lucid"], ["Lynk & Co", "lynk&co", "lynk co", "lynk-co"],
+    ["Maserati"], ["Maxus"], ["Mazda"], ["McLaren"], ["Mercedes-Benz", "mercedes benz", "mercedes", "merc"], ["MG"], ["Microcar"],
+    ["Microlino"], ["Mini"], ["Mitsubishi"], ["Morgan"], ["NIO"], ["Nissan"], ["Omoda"], ["Opel"], ["ORA", "gwm ora"], ["Pagani"],
+    ["Peugeot"], ["Piaggio"], ["Polestar"], ["Porsche"], ["Ram"], ["Renault"], ["Rolls-Royce", "rolls royce"], ["Rover"], ["Saab"],
+    ["Seat"], ["Seres"], ["Skoda", "škoda"], ["Smart"], ["SsangYong", "ssang yong"], ["Subaru"], ["Suzuki"], ["Tesla"], ["Toyota"],
+    ["VinFast"], ["Volkswagen", "vw"], ["Volvo"], ["Voyah"], ["XPENG", "xpeng motors"], ["Zeekr"],
   ];
-  // Aliases that stay part of the model name: "Range Rover Sport" is a Land Rover.
-  const KEEP_ALIASES = [["range rover", "Land Rover", "Range Rover"]];
+  // Aliases that stay part of the model name: "Range Rover Sport" is a Land Rover, "Maybach" a Mercedes-Benz.
+  const KEEP_ALIASES = [
+    ["range rover", "Land Rover", "Range Rover"],
+    ["mercedes-maybach", "Mercedes-Benz", "Maybach"],
+    ["maybach", "Mercedes-Benz", "Maybach"],
+  ];
 
   const slug = (s) =>
     s
@@ -332,22 +388,78 @@ globalThis.CarifyListing = (function () {
     };
   }
 
+  // Dealer titles over 90 characters often carry an equipment list: "… S-tronic (CH) - Matrix LED, ACC,
+  // AHK" is cut before the first separator. Shorter titles stay as they are; the title is at most 120
+  // characters in the end.
+  const TITLE_SEPARATORS = [" - ", " – ", " — ", " | ", ", ", " · ", " • ", " * "];
+
+  function shortTitle(line) {
+    if (line.length <= 90) return line;
+    let at = -1;
+    for (const sep of TITLE_SEPARATORS) {
+      const i = line.indexOf(sep, 12);
+      if (i >= 0 && (at < 0 || i < at)) at = i;
+    }
+    return at >= 0 ? line.slice(0, at).replace(/[\s,;:·|*–—-]+$/, "") : line;
+  }
+
+  // Brand lines that are no car title: badges and programs ("Mercedes-Benz Certified", "BMW Premium
+  // Selection", "Audi Approved :plus"), finance partners and dealer names ("Audi Zentrum Muster AG").
+  const BADGE_WORDS = new Set(
+    (
+      "premium certified approved selection selekt selected promise junge sterne das weltauto plus used car cars occasion occasions " +
+      "occasionen gebrauchtwagen financial services service finance bank leasing versicherung partner händler haendler dealer garage " +
+      "center centre zentrum store schweiz suisse svizzera switzerland"
+    ).split(" ")
+  );
+  const LEGAL_FORMS = new Set(["ag", "gmbh", "sa", "sàrl", "sarl", "sagl", "srl", "ltd", "kg"]);
+
+  // A brand-led line that names a car: { make, model, title } or null. Lines over 160 characters,
+  // breadcrumbs ("Startseite › BMW › X3"), sentences and lines with only the brand are no title.
+  function titleLine(line, low) {
+    if (line.length > 160 || !BRAND_RE.test(low) || /›|»| > /.test(line) || /[a-zäöüéèà]{3}\. [A-ZÄÖÜÉ]/.test(line)) return null;
+    const brand = brandOf(shortTitle(line));
+    if (!brand || !brand.model) return null;
+    const words = brand.model.toLowerCase().split(/[^a-zà-ÿ0-9]+/).filter(Boolean);
+    if (!words.length || words.every((w) => BADGE_WORDS.has(w)) || LEGAL_FORMS.has(words[words.length - 1])) return null;
+    return brand;
+  }
+
+  const titleKey = (brand) => brand.title.toLowerCase().replace(/[^a-z0-9à-ÿ]+/g, "");
+
   // ---------------------------------------------------------------------------
   // Text parser
   // ---------------------------------------------------------------------------
+  //
+  // 1. Lines: line breaks and table cells (copied with tabs) give one line each.
+  // 2. Labels: "Label value", "Label: value" or the label alone with the value on the next line. Labels
+  //    win over unlabelled values. A row that looks like a label but holds something else (mileage per
+  //    year, charging power, a search range) gives nothing and keeps its value line from the fallbacks.
+  // 3. Main region: the listing's own title and price box anchor it. It ends at the first block that
+  //    looks like another listing card (a brand-led title with a price right below it) or at a "similar
+  //    listings" heading followed by one; everything below belongs to other cars.
+  // 4. Fallbacks: unlabelled values inside the main region only, never from a line that belongs to a
+  //    label or sits right under a warranty, charging, inspection, leasing or new-price heading.
 
-  // Labels (lower case) per vehicle field; value = rest of the line or the next line.
+  // Labels (lower case) per vehicle field.
   const LABELS = {
     firstReg: [
-      "erstzulassung", "1. inverkehrsetzung", "1.inverkehrsetzung", "inverkehrsetzung", "erste zulassung",
-      "mise en circulation", "1re mise en circulation", "1ère mise en circulation", "première mise en circulation",
-      "immatricolazione", "prima immatricolazione", "first registration",
+      "erstzulassung", "erste zulassung", "1. zulassung", "1.zulassung", "1. inverkehrsetzung", "1.inverkehrsetzung",
+      "inverkehrsetzung", "1. inverkehrssetzung", "1.inverkehrssetzung", "inverkehrssetzung", "jahrgang",
+      "mise en circulation", "1re mise en circulation", "1ère mise en circulation", "1ere mise en circulation",
+      "première mise en circulation", "premiere mise en circulation", "première immatriculation", "premiere immatriculation",
+      "1re immatriculation", "1ère immatriculation", "1ere immatriculation", "immatricolazione", "prima immatricolazione",
+      "anno di immatricolazione", "first registration",
     ],
     km: ["kilometer", "kilometerstand", "km-stand", "laufleistung", "kilométrage", "kilometrage", "chilometraggio", "mileage"],
     ps: ["leistung", "motorleistung", "puissance", "potenza", "power"],
     fuel: ["treibstoff", "kraftstoff", "treibstoffart", "antriebsart", "motorart", "carburant", "carburante", "fuel", "fuel type"],
-    newPrice: ["neupreis", "katalogpreis", "neuwagenpreis", "listenpreis neu", "prix neuf", "prix catalogue", "prezzo nuovo", "new price"],
-    price: ["preis", "verkaufspreis", "barzahlungspreis", "angebotspreis", "prix", "prezzo", "price"],
+    newPrice: [
+      "neupreis", "katalogpreis", "neuwagenpreis", "listenpreis", "listenpreis neu", "prix neuf", "prix à neuf", "prix du neuf",
+      "prix catalogue", "prix de catalogue", "prezzo nuovo", "prezzo a nuovo", "prezzo da nuovo", "prezzo di listino", "prezzo listino",
+      "prezzo di catalogo", "prezzo catalogo", "new price", "list price",
+    ],
+    price: ["preis", "verkaufspreis", "barzahlungspreis", "barpreis", "angebotspreis", "prix", "prix de vente", "prezzo", "prezzo di vendita", "price"],
     isNew: ["zustand", "fahrzeugzustand", "fahrzeugart", "état", "etat", "condizione", "condition"],
     make: ["marke", "marque", "marca", "make"],
     model: ["modell", "modèle", "modello", "model"],
@@ -359,42 +471,90 @@ globalThis.CarifyListing = (function () {
     "^(?:" + [...LABEL_FIELD.keys()].sort((a, b) => b.length - a.length).map(escapeRe).join("|") + ")(?=$|[\\s:(*])"
   );
   const NUMERIC = new Set(["price", "newPrice", "km", "ps", "firstReg"]);
+  const DATA_FIELDS = new Set(["firstReg", "km", "ps", "fuel", "gearbox", "isNew", "price", "newPrice"]);
 
-  function labelOf(low) {
-    const m = LABEL_RE.exec(low);
-    return m ? { field: LABEL_FIELD.get(m[0]), len: m[0].length } : null;
-  }
-
-  const PRICE_SKIP = /neupreis|katalog|leasing|monat|mtl|rate|\/mt/;
-  // "Preis auf Anfrage": the label has no value, so the next line is not one either.
+  // "Preis auf Anfrage": there is no price, and no fallback may invent one.
   const ON_REQUEST = /anfrage|vereinbarung|demande|requête|richiesta|request/;
-  // VAT markers; the first one on a line counts. Group 1 = excl. VAT, else incl. VAT, so
-  // "CHF 41'900 inkl. MwSt (CHF 38'760 exkl. MwSt)" stays incl. An excl. or incl. word only counts with a
-  // VAT word a few characters later ("exkl. 8.1 % MwSt", "zzgl. gesetzl. MwSt", "exclusive of VAT"), so
-  // "exkl. Überführung" or a trim name like "Exclusive" is no marker. The VAT word may also come first
-  // ("MwSt. exkl.", "IVA esclusa", "TVA incluse"; not "MwSt. Exclusive"). Other excl. forms: "hors TVA",
-  // "HT", "TVA non comprise" and the word "netto" (not "Nettopreis" or "Netto-Preis": often a discounted
-  // price incl. VAT).
-  const VAT_WORDS = "(?:mwst|mehrwertsteuer|ust|tva|vat|iva)";
-  const VAT_WORD = VAT_WORDS + "(?![a-zà-ÿ])";
-  // Between the two words: digits, signs and spaces, plus at most two filler words.
-  const VAT_GAP = "[^a-zà-ÿ]{0,12}(?:(?:gesetzl[a-zà-ÿ]{0,6}|der|die|of|the|la|l)\\.?[^a-zà-ÿ]{1,6}){0,2}";
-  const VAT_MARK = new RegExp(
-    "(?:^|[^a-zà-ÿ])(?:(" +
-      "(?:ex[kc]l[a-zà-ÿ]{0,6}|escl[a-zà-ÿ]{0,4}|zzgl|zuz(?:ü|ue)gl[a-zà-ÿ]{0,4}|ohne|plus|più|\\+)" + VAT_GAP + VAT_WORD +
-      "|" + VAT_WORDS + "\\.? ?(?:ex[kc]l(?![a-zà-ÿ])|excluded|escl(?:us[ao])?(?![a-zà-ÿ]))|(?:tva|iva) non (?:compr|incl)" +
-      "|hors[ -]?tva(?![a-zà-ÿ])|ht(?![a-zà-ÿ])|netto(?![a-zà-ÿ-])" +
-      ")|(?:in[ck]l|compr)[a-zà-ÿ]{0,6}" + VAT_GAP + VAT_WORD +
-      "|" + VAT_WORDS + "\\.? ?(?:inkl|incl|compr|inbegr)|ttc(?![a-zà-ÿ])|brutto)"
+  const ON_REQUEST_LINE = /^(?:auf anfrage|nach vereinbarung|sur demande|su richiesta|on request)[.!]?$/;
+  // Search-filter rows ("Erstzulassung ab", "Kilometer bis", "Preis max.") name a range, not a value.
+  const RANGE =
+    /^(?:ab|bis|von|vom|min|minimum|mindestens|max|maximum|maximal|höchstens|unter|über|dès|à partir de|jusqu'?(?:à|au)?|da|fino(?: a| al)?|a partire da|from|to|up to|until|under|over)(?![a-zà-ÿ])/;
+  // Mileage rows of a leasing calculator ("Kilometer pro Jahr", "Kilométrage annuel") are no odometer.
+  const PER_YEAR =
+    /pro jahr|\/ ?jahr|jährl|im jahr|p\. ?a\.|annuel|par an(?![a-zà-ÿ])|\/ ?an(?![a-zà-ÿ])|annu[oa](?![a-zà-ÿ])|all'anno|l'anno|per year|\/ ?year|yearly|per annum|leasing/;
+  // Charging, battery, system and tax power are no engine power.
+  const POWER_SKIP = /lade|charg|ricaric|batter|akku|kwh|wallbox|fiscal|kapazit|capacit|system/;
+  // What may follow a price label: an amount, VAT or currency words, an inclusion or exclusion note or
+  // something in brackets ("Preis (CHF)", "Preis exkl. 8.1 % MwSt", "Prix HT", "Preis inkl.
+  // Überführung"). "Preis Sonderausstattung", "Prix des options", "Preis gesenkt" or "Preis pro Monat"
+  // are no price labels.
+  const PRICE_QUALIFIER =
+    /^(?:\(|\d|\+|(?:inkl|incl|inklusive|inclusive|including|exkl|excl|exklusive|exclusive|excluding|zzgl|zuzüglich|zuzueglich|ohne|mit|plus|avec|sans|hors|y compris|compris|con|senza|escl|esclusa|incluso|inclusa|iva|tva|mwst|mehrwertsteuer|ust|vat|ht|ttc|brutto|netto|chf|s?fr|in chf|en chf|in fr)(?![a-zà-ÿ]))/;
+  const VAT_RATE = /\d{1,2}(?:[.,]\d{1,2})? ?%/g;
+  const DASH_ONLY = /^(?:[-–—/]+|k\.? ?a\.?|n\.? ?a\.?|keine angabe|non disponible|non disponibile)$/;
+  // A unit in a power label: "Leistung (kW)" ⏎ "169", "Leistung (PS) 230", "Leistung in kW: 169".
+  const PS_UNIT = /^(?:\(\s?(kw|ps|ch|cv|hp|bhp)\s?\)|in (kw|ps|ch|cv|hp)(?![a-zà-ÿ])|(kw|ps|ch|cv|hp|bhp)(?![a-zà-ÿ]))[\s:]*/;
+  // The options of a skipped mileage select, one per line ("5'000 km", "10'000 km", …).
+  const KM_VALUE_LINE = /^\d[\d' .,]{0,9} ?km$/;
+
+  // Words in front of the first amount that make a line no price line (fallback only).
+  const LEAD_SKIP = new RegExp(
+    "neupreis|neuwagenpreis|katalogpreis|listenpreis|prix (?:à |du )?neuf|prix (?:de )?catalogue|prezzo (?:di |a |da )?(?:listino|nuovo)|" +
+      "prezzo (?:di )?catalogo|new price|list price|leasing|monat|mtl|mensualit|mois|mese|rat[ae](?![a-zà-ÿ])|" +
+      "(?:^|[^a-zà-ÿ])(?:ab|dès|da|from) |anzahlung|restwert|acompte|apport|anticipo|résiduelle|residuo|option|sonderausstattung|" +
+      "zubehör|accessoir|accessori|versicherung|assurance|assicura|garantie|garanzia|warranty|steuer|gebühr|frais|spese|bonus|" +
+      "prämie|rabatt|remise|sconto|marktwert|günstiger"
   );
-  const FALLBACK_PRICE_SKIP = /neu|katalog|leasing|monat|mtl|\/mt|rate|(?:^|[^a-zà-ÿ])ab |sparen|statt|versicherung|garantie/;
-  const FALLBACK_KM_SKIP = /km\/h|\/100|[a-zà-ÿ] 100 ?km|kwh|reichweite|range|autonomie|autonomia|wltp|bis|garantie|garanzia|guarantee|warranty|service|wartung|intervall/;
+  // The same for the value line of a price label: "Preis" ⏎ "Leasing ab CHF 389.–/Mt." is no price.
+  const LABEL_LEAD_SKIP =
+    /leasing|monat|mtl|mensualit|rat[ae](?![a-zà-ÿ])|(?:^|[^a-zà-ÿ])(?:ab|dès|da|from) |anzahlung|restwert|acompte|anticipo|option|sonderausstattung|neupreis|katalogpreis|listenpreis/;
+  // Words right before an amount that make it an old price, a new price or a saving: "statt CHF 45'600",
+  // "Sie sparen CHF 8'700", "(Neupreis CHF 58'900)".
+  const OLD_BEFORE = new RegExp(
+    "(?:^|[^a-zà-ÿ])(?:statt|anstatt|vorher|bisher|früher|ursprünglich|alt|uvp|neupreis|katalogpreis|listenpreis|au lieu de|avant|" +
+      "ancien prix|prix neuf|invece di|prima|instead of|was|previously|sparen|ersparnis|économisez|risparmi)[\\s:]{0,3}(?:chf|s?fr\\.?)? ?$"
+  );
+  // Right after an amount: a rate ("CHF 489.–/Mt.") or a difference ("CHF 2'300 günstiger") is no price.
+  const AFTER_SKIP = new RegExp(
+    "^(?:[.,]?[-–—]{1,2})? ?(?:/ ?(?:mt|mte|mtl|mon|monat|mois|mese|month|mo|m)(?![a-zà-ÿ])|(?:pro|im|je|per|par|au|al|a) " +
+      "(?:monat|mois|mese|month)|monatlich|mensuel|mensile|mtl|günstiger|billiger|unter|weniger|moins cher|de moins|in meno|cheaper|less|rabatt|ersparnis)"
+  );
+  const AMOUNT_LINE = /^(?:(?:chf|s?fr\.?) ?)?\d/;
+  const AMOUNT_ONLY = /^(?:(?:chf|s?fr\.?) ?)?\d[\d'., ]{0,12}(?:[.,]?[-–—]{1,2})?(?: ?(?:chf|s?fr\.?))?$/;
+
+  // A value line right under one of these headings belongs to it, not to the listing's car.
+  const PREV_SKIP = {
+    price: new RegExp(
+      "neupreis|katalogpreis|neuwagenpreis|listenpreis|prix (?:à |du )?neuf|prix (?:de )?catalogue|prezzo (?:di |a |da )?(?:listino|nuovo)|" +
+        "prezzo (?:di )?catalogo|new price|list price|leasing|anzahlung|restwert|rat[ae](?![a-zà-ÿ])|monat|mensualit|acompte|apport|" +
+        "anticipo|résiduelle|residuo|option|sonderausstattung|zubehör|accessoir|accessori|ersparnis|sparen|économ|risparm|versicherung|" +
+        "assurance|assicura|garantie|garanzia|warranty|service|statt|au lieu|invece|vorher|bisher|gesenkt|reduziert|baissé|ridotto|" +
+        "marktwert|marché|mercato|steuer|gebühr|frais|spese"
+    ),
+    km: new RegExp(
+      "garantie|garanzia|guarantee|warranty|reichweite|range|autonomie|autonomia|wltp|service|wartung|intervall|inspektion|zahnriemen|" +
+        "courroie|distribution|cinghia|tagliando|révision|revisione|laufzeit|bis|" + PER_YEAR.source
+    ),
+    firstReg: new RegExp(
+      "garantie|garanzia|guarantee|warranty|mfk|expertis|service|wartung|gültig|valable|valid|bis|jusqu|fino|prochaine|nächste|letzte|" +
+        "dernière|derniere|ultim|prossim|collaudo|revisione|tagliando|controllo|inspektion|prüfung|abgas|batterie|akku|verfügbar|" +
+        "lieferbar|available|disponib|inseriert|aktualisiert|publi|modelljahr|année modèle|anno modello|model year"
+    ),
+    ps: POWER_SKIP,
+  };
+  // Lines that are no source for an unlabelled value at all.
+  const KM_SKIP = new RegExp(
+    "km/h|/100|[a-zà-ÿ] 100 ?km|kwh|reichweite|range|autonomie|autonomia|wltp|bis|garantie|garanzia|guarantee|warranty|service|" +
+      "wartung|intervall|" + PER_YEAR.source
+  );
+  // "5 Jahre / 150'000 km", "24 Monate oder 50'000 km": a warranty or service limit, no mileage.
+  const DURATION_KM = /\d ?(?:jahre?n?|monate?n?|mte?|ans?|mois|anni|anno|mesi|years?|months?)(?![a-zà-ÿ]).{0,24}km/;
   // Warranty, inspection, availability or posting dates are not the first registration.
-  const FALLBACK_REG_SKIP = new RegExp(
+  const REG_SKIP = new RegExp(
     "garantie|garanzia|guarantee|warranty|mfk|expertise|service|wartung|gültig|valable|valid|bis|jusqu|fino|" +
       "prochaine|nächste|verfügbar|lieferbar|available|disponib|inseriert|aktualisiert|publi"
   );
-  const FALLBACK_POWER_SKIP = /lade|charg|ricaric|batter|akku|kwh|wallbox|fiscal|kapazit|capacit/;
+  const KEY_FACT = /(?:^|[^\d./])\d{1,2}[./](?:19|20)\d{2}(?!\d)|\d ?(?:km|ps|ch|cv|kw)(?![a-zà-ÿ])/;
   // Whole lines that are only a fuel or a gearbox ("Elektro", "Plug-in-Hybrid (Benzin/Elektro)", "Automat").
   const FUEL_HINT = /benzin|diesel|elektr|lectri|elettric|hybri|ibrid|plug|gas|essence|petrol|metano|gpl|cng|lpg|hydrog|idrog|wasserstoff|super|bleifrei/;
   const FUEL_WORDS = new Set(
@@ -409,12 +569,44 @@ globalThis.CarifyListing = (function () {
     "cambio automatico", "automatic", "schaltgetriebe", "manuell", "manuelle", "boîte manuelle", "manuale",
     "cambio manuale", "manual", "handschaltung",
   ]);
-  // Headings of "similar listings" blocks: everything from there on belongs to other cars.
+  // Condition shown as a badge or chip: a whole line. Registered cars (demo, day registration) are used.
+  // The short words ("Neu", "Nuovo") only count right at the title and price box.
+  const CONDITION_SHORT = new Map([["neu", true], ["neuf", true], ["neuve", true], ["nuovo", true], ["nuova", true], ["new", true]]);
+  const CONDITION_LINES = new Map([
+    ...["neuwagen", "neufahrzeug", "neues fahrzeug", "véhicule neuf", "voiture neuve", "veicolo nuovo", "auto nuova", "new car", "brand new"].map((w) => [w, true]),
+    ...[
+      "occasion", "gebraucht", "gebrauchtwagen", "gebrauchtfahrzeug", "vorführwagen", "vorführfahrzeug", "vorführmodell",
+      "tageszulassung", "véhicule d'occasion", "voiture d'occasion", "véhicule de démonstration", "démonstration", "usato", "usata",
+      "veicolo usato", "auto usata", "used", "used car", "pre-owned",
+    ].map((w) => [w, false]),
+  ]);
+  // Chips copied without a space: "OccasionAb MFK", "NeuwagenSofort verfügbar".
+  const CONDITION_GLUED = /^(Neuwagen|Neufahrzeug|Gebrauchtwagen|Occasion|Vorführwagen|Vorführfahrzeug|Tageszulassung|Usato|Nuovo|Neuf|Neu)(?=[A-ZÄÖÜÉ])/;
+  // Category in a breadcrumb right above the title: "Accueil › Occasions › Volkswagen › Tiguan".
+  const CATEGORY = new Map([
+    ["occasion", false], ["occasions", false], ["occasionen", false], ["gebrauchtwagen", false], ["tageszulassungen", false],
+    ["vorführwagen", false], ["voitures d'occasion", false], ["véhicules d'occasion", false], ["occasioni", false], ["usato", false],
+    ["auto usate", false], ["used cars", false], ["neuwagen", true], ["voitures neuves", true], ["véhicules neufs", true],
+    ["auto nuove", true], ["new cars", true],
+  ]);
+  // Headings of "similar listings" blocks (at the start of a short line without digits).
   const SIMILAR = [
-    "ähnliche fahrzeuge", "ähnliche inserate", "das könnte dich auch interessieren", "das könnte sie auch interessieren",
-    "weitere fahrzeuge", "annonces similaires", "véhicules similaires", "annunci simili", "veicoli simili",
-    "similar listings", "similar vehicles",
+    "ähnliche fahrzeuge", "ähnliche inserate", "ähnliche angebote", "ähnliche autos", "vergleichbare fahrzeuge", "vergleichbare angebote",
+    "vergleichbare inserate", "weitere fahrzeuge", "weitere angebote", "weitere inserate", "weitere autos", "mehr fahrzeuge",
+    "mehr angebote", "mehr inserate", "mehr von", "andere fahrzeuge", "andere angebote", "alle fahrzeuge", "fahrzeuge dieses händlers",
+    "fahrzeuge des händlers", "das könnte dich", "das könnte dir", "das könnte sie", "das könnte ihnen", "zuletzt angesehen",
+    "kürzlich angesehen", "zuletzt besucht", "empfehlungen", "empfohlene fahrzeuge", "passende fahrzeuge", "auch interessant",
+    "annonces similaires", "véhicules similaires", "voitures similaires", "offres similaires", "autres véhicules", "autres annonces",
+    "autres offres", "plus de véhicules", "plus d'annonces", "vous aimerez", "vous pourriez", "récemment consultés", "vus récemment",
+    "nos recommandations", "annunci simili", "veicoli simili", "auto simili", "offerte simili", "altri veicoli", "altri annunci",
+    "altre offerte", "altre auto", "potrebbe interessarti", "potrebbero interessarti", "ti potrebbe", "visti di recente",
+    "visti recentemente", "consigliati", "similar listings", "similar vehicles", "similar cars", "similar offers", "more vehicles",
+    "more listings", "more from", "other vehicles", "other listings", "recently viewed", "you may also like", "you might also like",
+    "recommended",
   ];
+  const SIMILAR_RE = new RegExp("^(?:" + SIMILAR.map(escapeRe).join("|") + ")(?![a-zà-ÿ])");
+  // A link or button, not a heading: "Ähnliche Fahrzeuge suchen", "Alle Fahrzeuge anzeigen".
+  const HEADING_VERB = /suchen|anzeigen|ansehen|zeigen|entdecken|vergleichen|voir|afficher|découvrir|rechercher|vedi|mostra|scopri|cerca|show|see|view|search|browse/;
 
   // Plausible values (A2); others are dropped with the warning "<field>Dropped".
   const RANGES = { price: [1000, 2000000], newPrice: [1000, 2000000], km: [0, 1000000], ps: [20, 2000] };
@@ -446,24 +638,15 @@ globalThis.CarifyListing = (function () {
 
   const FIELDS = ["title", "make", "model", "isNew", "firstReg", "km", "ps", "fuel", "gearbox", "price", "priceVatExcl", "newPrice"];
 
+  // Lines without hidden characters; a tab separates two cells of a copied table row.
   function toLines(text) {
     const lines = [];
-    for (const raw of clean(text).split(/\r\n|[\r\n\u0085\u2028\u2029]/)) {
-      const line = (raw.includes("  ") ? raw.replace(/ {2,}/g, " ") : raw).trim();
+    for (const raw of text.split(/\r\n|[\r\n\t\u0085\u2028\u2029]/)) {
+      const piece = clean(raw);
+      const line = (piece.includes("  ") ? piece.replace(/ {2,}/g, " ") : piece).trim();
       if (line) lines.push(line);
     }
     return lines;
-  }
-
-  // Index of the first "similar listings" heading that follows a price or label line.
-  function similarStart(lows, labels) {
-    let anchor = false;
-    for (let i = 0; i < lows.length; i += 1) {
-      const low = lows[i];
-      if (anchor && SIMILAR.some((p) => low.startsWith(p))) return i;
-      if (!anchor && (labels[i] || currencyAmount(low, 0))) anchor = true;
-    }
-    return lows.length;
   }
 
   function parseField(field, value) {
@@ -493,69 +676,321 @@ globalThis.CarifyListing = (function () {
     return null;
   }
 
-  // First VAT marker of a line: true = excl. VAT, false = incl. VAT, null = none.
+  // The listing's price on a line, as a token { value, start, end, prevEnd, nextStart } (positions in
+  // `low`), or null. Only amounts next to CHF/Fr. from index `from` on count. Old prices, new prices and
+  // savings ("statt CHF 45'600") are skipped; a struck-through old price copied in front of the current
+  // one ("CHF 43'900.– CHF 41'900.–") gives way to the lower amount; a rate ("CHF 489.–/Mt.") or a
+  // difference ("CHF 2'300 günstiger") is no price. `lead` rules out the whole line by the words in
+  // front of its first amount.
+  function priceIn(low, min, from, lead) {
+    const all = currencyAmounts(low, from);
+    const amounts = all.filter((t) => t.value >= min);
+    if (!amounts.length || (lead && lead.test(low.slice(from, amounts[0].start)))) return null;
+    const current = amounts.filter((t) => !OLD_BEFORE.test(low.slice(Math.max(from, t.start - 30), t.start)));
+    let pick = current[0];
+    if (!pick) return null;
+    const next = current[1];
+    if (next && next.value < pick.value && next.value >= pick.value / 2 && /^[\s.,–—-]{0,4}(?:(?:chf|s?fr\.?) ?)?$/.test(low.slice(pick.end, next.start))) {
+      pick = next;
+    }
+    if (AFTER_SKIP.test(low.slice(pick.end, pick.end + 24))) return null;
+    const at = all.indexOf(pick);
+    return {
+      value: pick.value,
+      start: pick.start,
+      end: pick.end,
+      hasPrev: at > 0,
+      prevEnd: at > 0 ? all[at - 1].end : from,
+      nextStart: at + 1 < all.length ? all[at + 1].start : low.length,
+    };
+  }
+
+  // A new price, as it stands: "Neupreis CHF 58'900.–" (the amount is no old price here).
+  function newPriceIn(low, from) {
+    const t = currencyAmounts(low, from)[0];
+    return t && !AFTER_SKIP.test(low.slice(t.end, t.end + 24)) ? t : null;
+  }
+
+  // Label analysis of one line, or null when it is no label:
+  // { field, rest, restLow, from, take: "same" | "next" | "none", skip, onRequest, unit }.
+  // take: where the value stands (rest of the line, next line, nowhere). skip: a row of this field that
+  // holds no value of the listing's car (per-year mileage, charging power, a search range); it still owns
+  // its value line, so no fallback reads it.
+  function readLabel(line, low) {
+    const m = LABEL_RE.exec(low);
+    if (!m) return null;
+    const field = LABEL_FIELD.get(m[0]);
+    const after = line.slice(m[0].length);
+    let rest = after.replace(/^[\s:*]+/, "");
+    let restLow = rest.toLowerCase();
+    // "Model Y" is a name, "Modell: Y" a label
+    if ((field === "make" || field === "model") && rest && !/^ ?:/.test(after)) return null;
+    const lab = { field, rest, restLow, from: line.length - rest.length, take: "same", skip: false, onRequest: false, unit: "" };
+    if (field === "price") {
+      if (ON_REQUEST.test(restLow)) {
+        lab.onRequest = true;
+        lab.take = "none";
+        return lab;
+      }
+      if (rest && !PRICE_QUALIFIER.test(restLow)) return null;
+    }
+    if (NUMERIC.has(field) && RANGE.test(restLow) && !(field === "ps" && /^m(?:in|ax)/.test(restLow))) lab.skip = true;
+    if (field === "km" && PER_YEAR.test(restLow)) lab.skip = true;
+    if (field === "ps") {
+      if (POWER_SKIP.test(low)) lab.skip = true;
+      const u = PS_UNIT.exec(restLow);
+      if (u) {
+        lab.unit = (u[1] || u[2] || u[3]) === "kw" ? "kw" : "ps";
+        rest = rest.slice(u[0].length);
+        restLow = restLow.slice(u[0].length);
+        Object.assign(lab, { rest, restLow, from: line.length - rest.length });
+      }
+    }
+    if (DASH_ONLY.test(restLow)) lab.take = "none";
+    else if (!rest || /^\([^)\d]{0,30}\)$/.test(rest)) lab.take = "next";
+    else if (NUMERIC.has(field)) {
+      const money = field === "price" || field === "newPrice";
+      if (!/\d/.test(money ? restLow.replace(VAT_RATE, "") : restLow) && rest.length <= (money ? 40 : 30)) lab.take = "next";
+    }
+    return lab;
+  }
+
+  // Value of the label on line i: { value, at, tok?, onRequest? } or null (no value line).
+  function labelValue(ctx, i) {
+    const lab = ctx.labels[i];
+    if (lab.take === "none") return null;
+    let at = i;
+    let from = lab.from;
+    if (lab.take === "next") {
+      if (i + 1 >= ctx.n || ctx.labels[i + 1]) return null;
+      at = i + 1;
+      from = 0;
+    }
+    const low = ctx.lows[at];
+    const text = at === i ? lab.rest : ctx.lines[at];
+    if (lab.field === "price") {
+      const tok = priceIn(low, 0, from, at === i ? null : LABEL_LEAD_SKIP);
+      if (tok) return { value: fin(tok.value), at, tok };
+      if (currencyAmounts(low, from).length) return { value: null, at }; // amounts, but none is the price
+      // a bare amount, the label names the currency: "Preis (CHF)" ⏎ "33'900.-"
+      const bare = low.slice(from).replace(VAT_RATE, " ");
+      const t = findNumber(bare, () => true);
+      if (t && !AFTER_SKIP.test(bare.slice(t.end, t.end + 24))) return { value: fin(t.value), at };
+      return { value: null, at, onRequest: ON_REQUEST.test(bare) };
+    }
+    if (lab.field === "newPrice") {
+      const tok = newPriceIn(low, from);
+      return { value: tok ? fin(tok.value) : parseChf(text), at };
+    }
+    if (lab.field === "ps" && lab.unit && !/[a-zà-ÿ]/.test(text.toLowerCase())) {
+      return { value: parsePower(`${text} ${lab.unit === "kw" ? "kW" : "PS"}`), at };
+    }
+    return { value: parseField(lab.field, text), at };
+  }
+
+  // The text split into lines, with a label analysis per line and, for every value line, the index of
+  // the label it belongs to (owner, -1 for none).
+  function prepare(text) {
+    const lines = toLines(text);
+    const n = lines.length;
+    const lows = lines.map((line) => line.toLowerCase());
+    const labels = lines.map((line, i) => readLabel(line, lows[i]));
+    const owner = new Array(n).fill(-1);
+    for (let i = 0; i + 1 < n; i += 1) {
+      const lab = labels[i];
+      if (!lab || lab.take !== "next" || labels[i + 1]) continue;
+      owner[i + 1] = i;
+      if (lab.skip && lab.field === "km") {
+        for (let j = i + 2; j < n && j < i + 14 && !labels[j] && KM_VALUE_LINE.test(lows[j]); j += 1) owner[j] = i;
+      }
+    }
+    return { lines, lows, labels, owner, n, titles: new Array(n), end: n, onRequest: false, newFromLabel: false };
+  }
+
+  function titleAt(ctx, i) {
+    if (ctx.titles[i] === undefined) ctx.titles[i] = ctx.labels[i] ? null : titleLine(ctx.lines[i], ctx.lows[i]);
+    return ctx.titles[i];
+  }
+
+  function firstTitle(ctx, end) {
+    for (let i = 0; i < end; i += 1) if (titleAt(ctx, i)) return i;
+    return -1;
+  }
+
+  // An amount at the start of a line that can be a listing price ("CHF 41'900.–", "41'900.– CHF").
+  const amountLine = (low) => AMOUNT_LINE.test(low) && priceIn(low, 1000, 0, LEAD_SKIP) !== null;
+
+  // Price box on line j: 0 no, 1 a price, 2 "Preis auf Anfrage".
+  function priceBox(ctx, j) {
+    const lab = ctx.labels[j];
+    if (lab) {
+      if (lab.field !== "price") return 0;
+      if (lab.onRequest) return 2;
+      const v = labelValue(ctx, j);
+      if (v && v.onRequest) return 2;
+      return v && v.value !== null && v.value >= 1000 ? 1 : 0;
+    }
+    if (ctx.owner[j] >= 0) return 0;
+    if (ON_REQUEST_LINE.test(ctx.lows[j])) return 2;
+    return amountLine(ctx.lows[j]) ? 1 : 0;
+  }
+
+  // The listing's own price box (the first one with a brand-led title at most 4 lines above or below it)
+  // and its title: { box, title, request }. A lone "Auf Anfrage" line only counts right under a title.
+  function anchor(ctx) {
+    for (let j = 0; j < ctx.n; j += 1) {
+      const box = priceBox(ctx, j);
+      if (!box) continue;
+      let title = -1;
+      for (let k = j - 1; k >= 0 && k >= j - 4 && title < 0; k -= 1) if (titleAt(ctx, k)) title = k;
+      if (title < 0 && box === 2 && !ctx.labels[j]) continue;
+      for (let k = j + 1; k < ctx.n && k <= j + 4 && title < 0; k += 1) if (titleAt(ctx, k)) title = k;
+      return { box: j, title, request: box === 2 };
+    }
+    return { box: -1, title: -1, request: false };
+  }
+
+  // A brand-led title with a short price line at most 3 lines below it and no price label in between:
+  // another car.
+  function cardAt(ctx, k, mainKey) {
+    const t = titleAt(ctx, k);
+    if (!t || titleKey(t) === mainKey || currencyAmounts(ctx.lows[k], 0).length) return false;
+    for (let j = k + 1; j < ctx.n && j <= k + 3; j += 1) {
+      const lab = ctx.labels[j];
+      if (lab && (lab.field === "price" || lab.field === "newPrice")) return false;
+      if (!lab && ctx.lows[j].length <= 40 && amountLine(ctx.lows[j])) return true;
+    }
+    return false;
+  }
+
+  // A "similar listings" heading with another car right below it. In-page navigation and links
+  // ("Ähnliche Fahrzeuge" above the data, "Weitere Fahrzeuge (124)", "Ähnliche Fahrzeuge suchen") are
+  // no heading: they have a count or a verb, or the data rows follow.
+  function headingAt(ctx, k, mainKey) {
+    const low = ctx.lows[k];
+    if (low.length > 60 || /\d/.test(low) || !SIMILAR_RE.test(low) || HEADING_VERB.test(low)) return false;
+    for (let j = k + 1; j < ctx.n && j <= k + 4; j += 1) {
+      if (ctx.labels[j]) return false;
+      const t = titleAt(ctx, j);
+      if (amountLine(ctx.lows[j]) || (t && titleKey(t) !== mainKey)) return true;
+    }
+    return false;
+  }
+
+  // End of the main region (exclusive). It is only cut after the main data: the price box, or at least
+  // two key facts (labelled rows, dates, km or power values) when there is no price box.
+  function regionEnd(ctx, main) {
+    const mainTitle = main.title >= 0 ? titleAt(ctx, main.title) : null;
+    const mainKey = mainTitle ? titleKey(mainTitle) : "";
+    let anchored = main.box >= 0;
+    let facts = 0;
+    for (let k = Math.max(main.box, main.title) + 1; k < ctx.n; k += 1) {
+      if (anchored && (cardAt(ctx, k, mainKey) || headingAt(ctx, k, mainKey))) return k;
+      const lab = ctx.labels[k];
+      if (!anchored && (lab ? DATA_FIELDS.has(lab.field) : KEY_FACT.test(ctx.lows[k])) && (facts += 1) >= 2) anchored = true;
+    }
+    return ctx.n;
+  }
+
+  // First VAT marker of a text: true = excl. VAT, false = incl. VAT, null = none.
   function vatMark(low) {
     const m = low === undefined ? null : VAT_MARK.exec(low);
     return m ? m[1] !== undefined : null;
   }
 
-  // Label line, then price line, then (when it has no amount of its own) the line after.
-  function vatExcl(lows, labelAt, valueAt) {
-    const mark = vatMark(lows[labelAt]) ?? vatMark(lows[valueAt]);
+  // VAT flag of the chosen price: a marker in its own part of the line (after the amount, then in front
+  // of it), then on its label line, then a note directly above or below that has no amount of its own.
+  // An "exkl." that belongs to another amount of the same line does not count: between two amounts,
+  // text after a separator ("(", "/", "|", ";", "·", ",") belongs to the second one.
+  const VAT_SEPARATOR = /[(/|;·,]/;
+
+  function vatFor(ctx, labelAt, at, tok) {
+    const low = ctx.lows[at];
+    let mark = null;
+    if (tok) {
+      let after = low.slice(tok.end, tok.nextStart);
+      const sep = tok.nextStart < low.length ? VAT_SEPARATOR.exec(after) : null;
+      if (sep) after = after.slice(0, sep.index);
+      let before = low.slice(tok.prevEnd, tok.start);
+      if (tok.hasPrev) before = before.slice(Math.max(...[..."(/|;·,"].map((c) => before.lastIndexOf(c))) + 1);
+      mark = vatMark(after);
+      if (mark === null) mark = vatMark(before);
+    } else {
+      mark = vatMark(low);
+    }
+    if (mark === null && labelAt >= 0 && labelAt !== at) mark = vatMark(ctx.lows[labelAt]);
     if (mark !== null) return mark;
-    const next = lows[valueAt + 1];
-    return next !== undefined && !currencyAmount(next, 0) && vatMark(next) === true;
+    const note = (i) => i >= 0 && i < ctx.n && !currencyAmounts(ctx.lows[i], 0).length && !titleAt(ctx, i);
+    const above = labelAt >= 0 && labelAt !== at ? -1 : at - 1;
+    if (note(above)) {
+      const m = vatMark(ctx.lows[above]);
+      if (m !== null) return m;
+    }
+    return note(at + 1) && vatMark(ctx.lows[at + 1]) === true;
   }
 
-  // "Label value", "Label: value" or the label alone with the value on the next line. The first
-  // plausible value wins; implausible ones are noted in `dropped` and the search goes on.
-  function labelled(lines, lows, labels, dropped) {
+  // Labelled values inside the main region; the first plausible value per field wins, implausible ones
+  // are noted in `dropped` and the search goes on.
+  function labelled(ctx, dropped) {
     const hits = {};
-    for (let i = 0; i < lines.length; i += 1) {
-      const label = labels[i];
-      if (!label || hits[label.field] !== undefined) continue;
-      const field = label.field;
-      const after = lines[i].slice(label.len);
-      const rest = after.replace(/^[\s:*]+/, "");
-      // "Model Y" is a name, "Modell: Y" a label
-      if ((field === "make" || field === "model") && rest && !/^ ?:/.test(after)) continue;
-      // "Puissance fiscale" is a tax class, not the engine power
-      if (field === "ps" && lows[i].includes("fiscal")) continue;
-      let at = i;
-      const qualifierOnly = /^\([^)\d]{0,30}\)$/.test(rest) || (NUMERIC.has(field) && rest.length <= 30 && !/\d/.test(rest));
-      if (!rest || qualifierOnly) {
-        if (ON_REQUEST.test(lows[i]) || i + 1 >= lines.length || labels[i + 1]) continue;
-        at = i + 1;
-      }
-      if (field === "price" && (PRICE_SKIP.test(lows[i]) || PRICE_SKIP.test(lows[at]))) continue;
-      const value = parseField(field, at === i ? rest : lines[at]);
-      if (value === null) continue;
-      if (!plausibleValue(field, value)) {
-        dropped.add(field);
+    for (let i = 0; i < ctx.end; i += 1) {
+      const lab = ctx.labels[i];
+      if (!lab || lab.skip) continue;
+      if (lab.onRequest) {
+        ctx.onRequest = true;
         continue;
       }
-      hits[field] = value;
-      if (field === "price") hits.priceVatExcl = vatExcl(lows, i, at);
+      if (hits[lab.field] !== undefined) continue;
+      const v = labelValue(ctx, i);
+      if (!v) continue;
+      if (v.onRequest) ctx.onRequest = true;
+      if (v.value === null) continue;
+      if (!plausibleValue(lab.field, v.value)) {
+        dropped.add(lab.field);
+        continue;
+      }
+      hits[lab.field] = v.value;
+      if (lab.field === "price") hits.priceVatExcl = vatFor(ctx, i, v.at, v.tok || null);
+      if (lab.field === "isNew" && v.value === true) ctx.newFromLabel = true;
     }
     return hits;
   }
 
-  // Unlabelled values, only for fields no label provided.
-  function fallbacks(lows, hits) {
-    if (hits.price === undefined) {
-      for (let i = 0; i < lows.length; i += 1) {
-        if (FALLBACK_PRICE_SKIP.test(lows[i])) continue;
-        const t = currencyAmount(lows[i], 1000);
-        if (t) {
-          hits.price = t.value;
-          hits.priceVatExcl = vatExcl(lows, i, i);
-          break;
+  // A line that may hold an unlabelled value: no label, no label's value line, and not right under a
+  // heading that makes it something else ("Werksgarantie" ⏎ "5 Jahre / 150'000 km").
+  function usable(ctx, i, prevSkip) {
+    if (ctx.labels[i] || ctx.owner[i] >= 0) return false;
+    const prev = ctx.lows[i - 1];
+    return prev === undefined || prev.length > 50 || /\d/.test(prev) || !prevSkip.test(prev);
+  }
+
+  // Unlabelled values inside the main region, only for fields no label provided.
+  function fallbacks(ctx, hits) {
+    const { lows, end } = ctx;
+    if (hits.price === undefined && !ctx.onRequest) {
+      for (let i = 0; i < end; i += 1) {
+        if (!usable(ctx, i, PREV_SKIP.price)) continue;
+        let tok = priceIn(lows[i], 1000, 0, LEAD_SKIP);
+        if (!tok) continue;
+        let at = i;
+        // a price drop copied as two lines, the old price first: the second, lower amount is the price
+        const j = i + 1;
+        if (j < end && AMOUNT_ONLY.test(lows[i]) && AMOUNT_LINE.test(lows[j]) && usable(ctx, j, PREV_SKIP.price)) {
+          const next = priceIn(lows[j], 1000, 0, LEAD_SKIP);
+          if (next && next.value < tok.value && next.value >= tok.value / 2) {
+            tok = next;
+            at = j;
+          }
         }
+        hits.price = tok.value;
+        hits.priceVatExcl = vatFor(ctx, -1, at, tok);
+        break;
       }
     }
     if (hits.km === undefined) {
-      for (const low of lows) {
-        if (!/km|kilom|chilom/.test(low) || FALLBACK_KM_SKIP.test(low)) continue;
+      for (let i = 0; i < end; i += 1) {
+        const low = lows[i];
+        if (!/km|kilom|chilom/.test(low) || KM_SKIP.test(low) || DURATION_KM.test(low) || !usable(ctx, i, PREV_SKIP.km)) continue;
         const t = findNumber(low, (n) => isKm(low, n));
         if (t) {
           hits.km = Math.round(t.value);
@@ -563,9 +998,11 @@ globalThis.CarifyListing = (function () {
         }
       }
     }
-    if (hits.firstReg === undefined) {
-      for (const low of lows) {
-        const m = FALLBACK_REG_SKIP.test(low) ? null : MONTH_YEAR.exec(low);
+    // A new car has no first registration of its own (A3.10); dates on its page belong to other things.
+    if (hits.firstReg === undefined && !ctx.newFromLabel) {
+      for (let i = 0; i < end; i += 1) {
+        const low = lows[i];
+        const m = REG_SKIP.test(low) || !usable(ctx, i, PREV_SKIP.firstReg) ? null : MONTH_YEAR.exec(low);
         const reg = m && monthOf(m[2], m[1]);
         if (reg) {
           hits.firstReg = reg;
@@ -575,8 +1012,9 @@ globalThis.CarifyListing = (function () {
     }
     if (hits.ps === undefined) {
       const scan = (hint, accept, factor) => {
-        for (const low of lows) {
-          if (!hint.test(low) || FALLBACK_POWER_SKIP.test(low)) continue;
+        for (let i = 0; i < end; i += 1) {
+          const low = lows[i];
+          if (!hint.test(low) || POWER_SKIP.test(low) || !usable(ctx, i, PREV_SKIP.ps)) continue;
           const t = findNumber(low, (n) => accept(unitAfter(low, n.end).word));
           if (t) return Math.round(t.value * factor);
         }
@@ -587,8 +1025,9 @@ globalThis.CarifyListing = (function () {
       if (hits.ps === undefined) delete hits.ps;
     }
     if (hits.fuel === undefined) {
-      for (const low of lows) {
-        if (low.length > 40 || !FUEL_HINT.test(low) || !/^[a-zà-ÿ()/,+ -]+$/.test(low)) continue;
+      for (let i = 0; i < end; i += 1) {
+        const low = lows[i];
+        if (low.length > 40 || ctx.labels[i] || ctx.owner[i] >= 0 || !FUEL_HINT.test(low) || !/^[a-zà-ÿ()/,+ -]+$/.test(low)) continue;
         if (!low.split(/[\s()/,+-]+/).every((w) => !w || FUEL_WORDS.has(w))) continue;
         const fuel = parseFuel(low);
         if (fuel) {
@@ -598,8 +1037,44 @@ globalThis.CarifyListing = (function () {
       }
     }
     if (hits.gearbox === undefined) {
-      const line = lows.find((low) => GEARBOX_LINES.has(low));
-      if (line) hits.gearbox = parseGearbox(line);
+      for (let i = 0; i < end; i += 1) {
+        if (ctx.owner[i] < 0 && GEARBOX_LINES.has(lows[i])) {
+          hits.gearbox = parseGearbox(lows[i]);
+          break;
+        }
+      }
+    }
+  }
+
+  // Condition shown only as a badge or chip, from 3 lines above the title on; else the category of a
+  // breadcrumb right above the title. Lines before that (the portal's menu: "Occasionen", "Neuwagen")
+  // never count.
+  function condition(ctx, main, hits) {
+    const top = main.title >= 0 ? main.title : main.box;
+    if (hits.isNew !== undefined || top < 0) return;
+    const from = Math.max(0, top - 3);
+    const near = Math.max(main.title, main.box) + 3;
+    for (let i = from; i < ctx.end; i += 1) {
+      if (ctx.labels[i] || ctx.owner[i] >= 0) continue;
+      const low = ctx.lows[i].replace(/[.!:]+$/, "");
+      let v = CONDITION_LINES.get(low);
+      if (v === undefined && i <= near) v = CONDITION_SHORT.get(low);
+      const glued = v === undefined ? CONDITION_GLUED.exec(ctx.lines[i]) : null;
+      if (glued) v = CONDITION_LINES.get(glued[1].toLowerCase()) ?? (i <= near ? CONDITION_SHORT.get(glued[1].toLowerCase()) : undefined);
+      if (v !== undefined) {
+        hits.isNew = v;
+        return;
+      }
+    }
+    for (let i = from; i < top; i += 1) {
+      if (!/›|»| > /.test(ctx.lines[i])) continue;
+      for (const part of ctx.lows[i].split(/[›»>]/)) {
+        const v = CATEGORY.get(part.trim());
+        if (v !== undefined) {
+          hits.isNew = v;
+          return;
+        }
+      }
     }
   }
 
@@ -616,21 +1091,15 @@ globalThis.CarifyListing = (function () {
     if (hits.price === undefined) delete hits.priceVatExcl;
   }
 
-  // Title: first line of at most 90 characters that starts with a known brand (lines with only the
-  // brand count last).
-  function titleFrom(lines, lows, hits) {
-    let named = null;
+  // Title: the main title (see anchor), else the first brand-led title of the main region; a line with
+  // only the brand counts last.
+  function titleFrom(ctx, main, hits) {
+    const named = main.title >= 0 ? titleAt(ctx, main.title) : null;
     let bare = null;
-    for (let i = 0; i < lines.length; i += 1) {
-      const m = lines[i].length <= 90 ? BRAND_RE.exec(lows[i]) : null;
-      if (!m || (bare && m[0].length === lows[i].length)) continue;
-      const brand = brandOf(lines[i]);
-      if (!brand) continue;
-      if (brand.model) {
-        named = brand;
-        break;
-      }
-      if (!bare) bare = brand;
+    for (let i = 0; i < ctx.end && !named && !bare; i += 1) {
+      if (ctx.lines[i].length > 90 || ctx.labels[i] || !BRAND_RE.test(ctx.lows[i])) continue;
+      const brand = brandOf(ctx.lines[i]);
+      if (brand && !brand.model) bare = brand;
     }
     const brand = named || bare;
     if (hits.make === undefined && brand) hits.make = brand.make;
@@ -639,6 +1108,7 @@ globalThis.CarifyListing = (function () {
     else if (hits.make !== undefined) hits.title = cut(hits.model !== undefined ? `${hits.make} ${hits.model}` : hits.make, 120);
   }
 
+  // Pasted text → { hits, warns, titleAnchored } (titleAnchored: the title stands at the price box).
   function extract(text) {
     const warns = [];
     let input = text;
@@ -646,19 +1116,40 @@ globalThis.CarifyListing = (function () {
       input = cut(input, MAX_TEXT);
       warns.push(warning("textTruncated"));
     }
-    const all = toLines(input);
-    const allLows = all.map((line) => line.toLowerCase());
-    const allLabels = allLows.map(labelOf);
-    const end = similarStart(allLows, allLabels);
-    const lines = all.slice(0, end);
-    const lows = allLows.slice(0, end);
+    const ctx = prepare(input);
+    const main = anchor(ctx);
+    const anchored = main.title >= 0;
+    ctx.end = regionEnd(ctx, main);
+    if (main.title < 0) main.title = firstTitle(ctx, ctx.end);
+    ctx.onRequest = main.request;
     const dropped = new Set();
-    const hits = labelled(lines, lows, allLabels.slice(0, end), dropped);
-    fallbacks(lows, hits);
+    const hits = labelled(ctx, dropped);
+    fallbacks(ctx, hits);
+    condition(ctx, main, hits);
     plausible(hits, warns, dropped);
-    titleFrom(lines, lows, hits);
-    return { hits, warns };
+    titleFrom(ctx, main, hits);
+    return { hits, warns, titleAnchored: anchored };
   }
+
+  // VAT markers; the first one counts. Group 1 = excl. VAT, else incl. VAT, so
+  // "CHF 41'900 inkl. MwSt (CHF 38'760 exkl. MwSt)" stays incl. An excl. or incl. word only counts with a
+  // VAT word a few characters later ("exkl. 8.1 % MwSt", "zzgl. gesetzl. MwSt", "exclusive of VAT"), so
+  // "exkl. Überführung" or a trim name like "Exclusive" is no marker. The VAT word may also come first
+  // ("MwSt. exkl.", "IVA esclusa", "TVA incluse"; not "MwSt. Exclusive"). Other excl. forms: "hors TVA",
+  // "HT", "TVA non comprise" and the word "netto" (not "Nettopreis" or "Netto-Preis": often a discounted
+  // price incl. VAT).
+  const VAT_WORDS = "(?:mwst|mehrwertsteuer|ust|tva|vat|iva)";
+  const VAT_WORD = VAT_WORDS + "(?![a-zà-ÿ])";
+  // Between the two words: digits, signs and spaces, plus at most two filler words.
+  const VAT_GAP = "[^a-zà-ÿ]{0,12}(?:(?:gesetzl[a-zà-ÿ]{0,6}|der|die|of|the|la|l)\\.?[^a-zà-ÿ]{1,6}){0,2}";
+  const VAT_MARK = new RegExp(
+    "(?:^|[^a-zà-ÿ])(?:(" +
+      "(?:ex[kc]l[a-zà-ÿ]{0,6}|escl[a-zà-ÿ]{0,4}|zzgl|zuz(?:ü|ue)gl[a-zà-ÿ]{0,4}|ohne|plus|più|\\+)" + VAT_GAP + VAT_WORD +
+      "|" + VAT_WORDS + "\\.? ?(?:ex[kc]l(?![a-zà-ÿ])|excluded|escl(?:us[ao])?(?![a-zà-ÿ]))|(?:tva|iva) non (?:compr|incl)" +
+      "|hors[ -]?tva(?![a-zà-ÿ])|ht(?![a-zà-ÿ])|netto(?![a-zà-ÿ-])" +
+      ")|(?:in[ck]l|compr)[a-zà-ÿ]{0,6}" + VAT_GAP + VAT_WORD +
+      "|" + VAT_WORDS + "\\.? ?(?:inkl|incl|compr|inbegr)|ttc(?![a-zà-ÿ])|brutto)"
+  );
 
   const emptyVehicle = () => ({
     title: "",
@@ -678,17 +1169,18 @@ globalThis.CarifyListing = (function () {
 
   // found = fields with a value from the listing, in FIELDS order; priceVatExcl comes with every
   // price (true or false), so taking over all found fields never keeps a stale flag.
-  // Warnings only for fields that stayed empty, each code once.
+  // Warnings only for fields that stayed empty, each code once. Strings carry no hidden characters.
   function result(hits, warns, url) {
     const vehicle = emptyVehicle();
     const found = [];
     for (const field of FIELDS) {
-      const v = field === "priceVatExcl" ? (found.includes("price") ? hits.priceVatExcl === true : undefined) : hits[field];
+      let v = field === "priceVatExcl" ? (found.includes("price") ? hits.priceVatExcl === true : undefined) : hits[field];
+      if (typeof v === "string") v = v.replace(HIDDEN, "").trim();
       if (v === undefined || v === null || v === "") continue;
       vehicle[field] = v;
       found.push(field);
     }
-    vehicle.url = safeUrl(url);
+    vehicle.url = cleanListingUrl(url);
     const warnings = [];
     for (const w of warns) {
       if ((!w.field || !found.includes(w.field)) && !warnings.some((x) => x.code === w.code)) warnings.push(w);
@@ -711,8 +1203,9 @@ globalThis.CarifyListing = (function () {
   // Bookmarklet payload: JSON-LD first, the page text fills the gaps
   // ---------------------------------------------------------------------------
 
-  const VEHICLE_TYPES = /Car|Vehicle|Product|Motorcycle|MotorizedBicycle/;
-  const OFFER_TYPE = /Offer/;
+  const VEHICLE_TYPE = /(?:^|[\s/:])(?:Car|Vehicle|BusOrCoach|Motorcycle|MotorizedBicycle)(?=$|\s)/;
+  const PRODUCT_TYPE = /(?:^|[\s/:])(?:Product|IndividualProduct|ProductModel|SomeProducts)(?=$|\s)/;
+  const OFFER_TYPE = /(?:^|[\s/:])(?:Offer|AggregateOffer)(?=$|\s)/;
 
   function ldType(o) {
     const t = o["@type"];
@@ -720,27 +1213,46 @@ globalThis.CarifyListing = (function () {
     return Array.isArray(t) ? t.slice(0, 5).filter((x) => typeof x === "string").join(" ").slice(0, 200) : "";
   }
 
-  // Plain objects from ld (arrays, "@graph" and "itemOffered" flattened), at most 10, limited depth.
+  // Plain objects from ld (arrays, "@graph", "mainEntity" and "itemOffered" flattened), at most 10, limited
+  // depth: [{ o, type, offer }], offer = the Offer that offers this object (itemOffered) or null.
   function ldItems(ld) {
     const out = [];
-    const visit = (node, depth) => {
+    const visit = (node, depth, offer) => {
       if (out.length >= 10 || depth > 3) return;
       if (Array.isArray(node)) {
-        for (const item of node.slice(0, 20)) visit(item, depth + 1);
+        for (const item of node.slice(0, 20)) visit(item, depth + 1, offer);
       } else if (isObj(node)) {
-        out.push(node);
-        visit(node["@graph"], depth + 1);
-        visit(node.itemOffered, depth + 1);
+        const type = ldType(node);
+        out.push({ o: node, type, offer });
+        visit(node["@graph"], depth + 1, null);
+        visit(node.mainEntity, depth + 1, null);
+        visit(node.itemOffered, depth + 1, OFFER_TYPE.test(type) ? node : null);
       }
     };
-    visit(ld, 0);
+    visit(ld, 0, null);
     return out;
   }
+
+  // JSON-LD inside a script tag is not entity-decoded: "LYNK &amp; CO", "&#8211;", "&quot;".
+  const ENTITY = /&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|quot|apos|lt|gt|nbsp));/gi;
+  const NAMED_ENTITIES = { amp: "&", quot: '"', apos: "'", lt: "<", gt: ">", nbsp: " " };
+
+  function decodeEntities(s) {
+    if (!s.includes("&")) return s;
+    return s.replace(ENTITY, (m, dec, hex, name) => {
+      if (name) return NAMED_ENTITIES[name.toLowerCase()];
+      const cp = dec ? Number(dec) : parseInt(hex, 16);
+      return cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : "";
+    });
+  }
+
+  // A JSON-LD string: entities decoded, then cleaned like any other text.
+  const ldString = (v, max) => (typeof v === "string" ? shortText(decodeEntities(cut(v, max * 8 + 50)), max) : "");
 
   // Text of a JSON-LD value: a string, the name of an object, or the first of a list of either.
   function ldText(v, max) {
     const x = first(v);
-    return shortText(isObj(x) ? x.name : x, max);
+    return ldString(isObj(x) ? x.name : x, max);
   }
 
   function ldMake(v) {
@@ -750,76 +1262,161 @@ globalThis.CarifyListing = (function () {
     return brand ? brand.make : cut(name, 40).trim();
   }
 
+  // schema.org URL or word: "https://schema.org/UsedCondition", "NewCondition", "Occasion", "used".
   function ldCondition(v) {
-    const s = shortText(first(v), 100).toLowerCase();
+    const s = ldString(first(v), 100).toLowerCase();
+    if (!s) return null;
     if (s.includes("newcondition")) return true;
-    return /usedcondition|refurbishedcondition|damagedcondition/.test(s) ? false : null;
+    if (/usedcondition|refurbishedcondition|damagedcondition/.test(s)) return false;
+    return parseCondition(s);
   }
 
-  // offers.price (or offers[n].price, or the price of an Offer itself), only in CHF or without currency.
-  function ldPrice(o, type) {
-    const offers = list(o.offers);
-    if (OFFER_TYPE.test(type)) offers.push(o);
-    for (const offer of offers) {
-      if (!isObj(offer)) continue;
-      const cur = offer.priceCurrency;
-      if (cur !== undefined && cur !== null && cur !== "" && !(typeof cur === "string" && cur.trim().toUpperCase() === "CHF")) continue;
-      const price = num(offer.price);
-      if (price !== null) return price;
+  const chfOrNone = (cur) => cur === undefined || cur === null || cur === "" || (typeof cur === "string" && cur.trim().toUpperCase() === "CHF");
+
+  // Price of an Offer or AggregateOffer (price, lowPrice when it equals highPrice, priceSpecification.price),
+  // only in CHF or without currency: { price, vatExcl } (vatExcl from valueAddedTaxIncluded, or undefined).
+  // A price of 0 means "on request".
+  function offerPrice(offer) {
+    if (!isObj(offer) || !chfOrNone(offer.priceCurrency)) return null;
+    const vatOf = (o, fallback) => (typeof o.valueAddedTaxIncluded === "boolean" ? !o.valueAddedTaxIncluded : fallback);
+    const specs = list(offer.priceSpecification).filter((s) => isObj(s) && chfOrNone(s.priceCurrency === undefined ? offer.priceCurrency : s.priceCurrency));
+    let price = num(offer.price);
+    if (price === null) {
+      const low = num(offer.lowPrice);
+      const high = num(offer.highPrice);
+      if (low !== null && (high === null || high === low)) price = low;
+    }
+    if (price) {
+      // the flag may sit on a priceSpecification of the same amount
+      const spec = specs.find((s) => num(s.price) === null || num(s.price) === price);
+      return { price, vatExcl: vatOf(offer, spec ? vatOf(spec, undefined) : undefined) };
+    }
+    for (const spec of specs) {
+      const p = num(spec.price);
+      if (p) return { price: p, vatExcl: vatOf(spec, vatOf(offer, undefined)) };
     }
     return null;
   }
 
+  // mileageFromOdometer: a number, "48'500 km", or { value, unitCode KMT/KM or unitText "km" }.
   function ldKm(v) {
     let value = v;
     if (isObj(v)) {
-      const unit = (shortText(v.unitCode, 20) || shortText(v.unitText, 20)).toUpperCase();
+      const unit = (ldString(v.unitCode, 20) || ldString(v.unitText, 20)).toUpperCase();
       if (unit && unit !== "KMT" && unit !== "KM") return null;
       value = v.value;
+    }
+    if (typeof value === "string") {
+      const s = ldString(value, 40).toLowerCase();
+      return /mi(?![a-zà-ÿ])|mile|meile/.test(s) ? null : parseKm(s);
     }
     const km = num(value);
     return km === null ? null : fin(Math.round(km));
   }
 
-  // vehicleEngine(.enginePower): PS/HP/BHP as is, kW converted; PS wins over kW.
+  // vehicleEngine(.enginePower): PS/HP/BHP/N12 as is, kW converted, a text such as "190 PS" parsed;
+  // PS wins over kW, both over text.
+  const PS_CODES = new Set(["BHP", "HP", "PS", "N12"]);
+  const KW_CODES = new Set(["KWT", "KW"]);
+
   function ldPower(engine) {
     let kw = null;
+    let text = null;
     for (const e of list(engine)) {
       if (!isObj(e)) continue;
       for (const p of list(e.enginePower)) {
+        if (typeof p === "string") {
+          if (text === null) text = parsePower(ldString(p, 60));
+          continue;
+        }
         if (!isObj(p)) continue;
-        const unit = (shortText(p.unitCode, 20) || shortText(p.unitText, 20)).toUpperCase();
+        const unit = (ldString(p.unitCode, 20) || ldString(p.unitText, 20)).toUpperCase();
         const value = num(p.value);
-        if (value === null) continue;
-        if (unit === "BHP" || unit === "HP" || unit === "PS") return fin(Math.round(value));
-        if ((unit === "KWT" || unit === "KW") && kw === null) kw = fin(Math.round(value * KW_TO_PS));
+        if (value !== null) {
+          if (PS_CODES.has(unit)) return fin(Math.round(value));
+          if (KW_CODES.has(unit) && kw === null) kw = fin(Math.round(value * KW_TO_PS));
+        } else if (typeof p.value === "string" && text === null) {
+          const s = ldString(p.value, 60);
+          if (/[a-zà-ÿ]/i.test(s)) text = parsePower(s); // "140 kW"; a bare number without unit stays open
+        }
       }
     }
-    return kw;
+    return kw !== null ? kw : text;
   }
 
-  // Fields of one JSON-LD object; the first plausible value per field wins.
-  function readLd(o, ld, dropped) {
-    const type = ldType(o);
-    const vehicle = VEHICLE_TYPES.test(type);
-    if (!vehicle && !OFFER_TYPE.test(type)) return;
+  // fuelType: a string, an object or a list. Electric plus petrol or diesel in a list is a plug-in
+  // hybrid; such a guess gives way to a hybrid or plug-in hybrid in the page text.
+  function ldFuel(v) {
+    const fuels = (Array.isArray(v) ? v.slice(0, 3) : [v]).map((x) => parseFuel(ldString(isObj(x) ? x.name : x, 100))).filter(Boolean);
+    if (fuels.length < 2) return fuels.length ? { fuel: fuels[0], guess: false } : null;
+    if (fuels.includes("phev")) return { fuel: "phev", guess: false };
+    if (fuels.includes("electric") && (fuels.includes("petrol") || fuels.includes("diesel"))) return { fuel: "phev", guess: true };
+    return { fuel: fuels.includes("hybrid") ? "hybrid" : fuels[0], guess: true };
+  }
+
+  // Fields of one JSON-LD object (and of the Offer that offers it) into ld; the first plausible value per
+  // field wins.
+  function readObject(item, ld, dropped) {
+    const o = item.o;
     const set = (field, value) => {
-      if (ld[field] !== undefined || value === null || value === undefined || value === "") return;
-      if (plausibleValue(field, value)) ld[field] = value;
-      else dropped.add(field);
+      if (ld[field] !== undefined || value === null || value === undefined || value === "") return false;
+      if (plausibleValue(field, value)) {
+        ld[field] = value;
+        return true;
+      }
+      dropped.add(field);
+      return false;
     };
-    set("price", ldPrice(o, type));
-    const offer = list(o.offers).find(isObj);
-    set("isNew", ldCondition(o.itemCondition) ?? (offer ? ldCondition(offer.itemCondition) : null));
-    if (!vehicle) return;
-    set("name", ldText(o.name, 200));
+    const offers = list(o.offers).filter(isObj);
+    if (item.offer) offers.push(item.offer);
+    for (const offer of offers) {
+      const p = offerPrice(offer);
+      if (p && set("price", p.price) && p.vatExcl !== undefined) ld.priceVatExcl = p.vatExcl;
+    }
+    let isNew = ldCondition(o.itemCondition);
+    for (const offer of offers) if (isNew === null) isNew = ldCondition(offer.itemCondition);
+    set("isNew", isNew);
+    set("name", ldString(o.name, 200));
     set("make", ldMake(o.brand) || ldMake(o.manufacturer));
     set("model", ldText(o.model, 80));
     set("km", ldKm(o.mileageFromOdometer));
     set("firstReg", parseMonthYear(ldText(o.dateVehicleFirstRegistered, 40)));
-    set("fuel", parseFuel(ldText(o.fuelType, 100)));
+    const fuel = ldFuel(o.fuelType);
+    if (fuel && set("fuel", fuel.fuel)) ld.fuelGuess = fuel.guess;
     set("gearbox", parseGearbox(ldText(o.vehicleTransmission, 100)));
     set("ps", ldPower(o.vehicleEngine));
+  }
+
+  const tokens = (s) => s.toLowerCase().split(/[^a-z0-9à-ÿ]+/).filter((t) => t.length > 1);
+  const nameKey = (s) => s.toLowerCase().replace(/[^a-z0-9à-ÿ]+/g, "");
+
+  // The listing's car from JSON-LD: a Car/Vehicle object (a Product only when there is none) that best
+  // matches the page title and the link; standalone Offers and other cars (a sponsored Product, a
+  // carousel) are not read. Objects without a name or with the same name fill its gaps.
+  function readLd(root, pageTitle, hint, dropped) {
+    const ld = {};
+    const items = ldItems(root);
+    let pool = items.filter((it) => VEHICLE_TYPE.test(it.type));
+    if (!pool.length) pool = items.filter((it) => PRODUCT_TYPE.test(it.type));
+    if (!pool.length) return ld;
+    const ref = new Set(tokens(`${pageTitle} ${hint.make || ""} ${hint.model || ""}`));
+    let main = pool[0];
+    let best = -1;
+    for (const it of pool) {
+      const score = tokens(ldString(it.o.name, 200)).filter((t) => ref.has(t)).length;
+      if (score > best) {
+        best = score;
+        main = it;
+      }
+    }
+    readObject(main, ld, dropped);
+    const key = nameKey(ldString(main.o.name, 200));
+    for (const it of pool) {
+      if (it === main) continue;
+      const other = nameKey(ldString(it.o.name, 200));
+      if (!other || (key && (other.startsWith(key) || key.startsWith(other)))) readObject(it, ld, dropped);
+    }
+    return ld;
   }
 
   // Page title without the portal's suffixes: "BMW X5 kaufen - AutoScout24" → "BMW X5".
@@ -841,31 +1438,40 @@ globalThis.CarifyListing = (function () {
     try {
       if (!isObj(obj)) return null;
       if (obj.v !== PAYLOAD_VERSION) return { versionMismatch: true };
-      const url = safeUrl(obj.url);
-      const ld = {};
+      const url = cleanListingUrl(obj.url);
+      const pageTitle = cleanTitle(obj.title);
+      const pageBrand = pageTitle ? brandOf(shortTitle(pageTitle)) : null;
+      const hint = hintsFromUrl(url);
       const dropped = new Set();
-      for (const item of ldItems(obj.ld)) readLd(item, ld, dropped);
+      const ld = readLd(obj.ld, pageTitle, hint, dropped);
       const warns = [];
       plausible(ld, warns, dropped);
-      const fromText = typeof obj.text === "string" ? extract(obj.text) : { hits: {}, warns: [] };
+      const fromText = typeof obj.text === "string" ? extract(obj.text) : { hits: {}, warns: [], titleAnchored: false };
       const t = fromText.hits;
-      const nameBrand = ld.name ? brandOf(ld.name) : null;
-      const pageTitle = cleanTitle(obj.title);
-      const pageBrand = pageTitle ? brandOf(pageTitle) : null;
-      const hint = hintsFromUrl(url);
+      const nameBrand = ld.name ? brandOf(shortTitle(ld.name)) : null;
       const pick = (...values) => values.find((v) => v) || "";
       const make = pick(ld.make, nameBrand && nameBrand.make, t.make, pageBrand && pageBrand.make, hint.make);
       const model = pick(ld.model, nameBrand && nameBrand.model, t.model, pageBrand && pageBrand.model, hint.model);
       let title = "";
       if (nameBrand) title = nameBrand.title;
       else if (ld.name) title = make && !ld.name.toLowerCase().startsWith(make.toLowerCase()) ? `${make} ${ld.name}` : ld.name;
-      else title = pick(t.title, pageBrand && pageBrand.title, pageTitle, make && model ? `${make} ${model}` : make);
+      else {
+        // the text title only comes first when it stands at the price box; else it may be an equipment line
+        const page = pageBrand && pageBrand.title;
+        const text = fromText.titleAnchored ? [t.title, page] : [page, t.title];
+        title = pick(...text, pageTitle, make && model ? `${make} ${model}` : make);
+      }
       const hits = { title: cut(title, 120).trim(), make, model };
       for (const field of ["isNew", "firstReg", "km", "ps", "fuel", "gearbox", "price", "newPrice"]) {
         hits[field] = ld[field] !== undefined ? ld[field] : t[field];
       }
-      // An "exkl. MwSt" in the text only counts for the price it belongs to.
-      hits.priceVatExcl = t.price !== undefined && t.price === hits.price ? t.priceVatExcl : false;
+      // A JSON-LD fuel gives way to a more specific one in the text ("Elektro" vs. "Plug-in-Hybrid").
+      const specific = { phev: 2, hybrid: 1 };
+      if (ld.fuel !== undefined && t.fuel !== undefined && (specific[t.fuel] || 0) > (ld.fuelGuess ? 0 : specific[ld.fuel] || 0)) hits.fuel = t.fuel;
+      // An "exkl. MwSt" in the text only counts for the price it belongs to; JSON-LD's own
+      // valueAddedTaxIncluded counts for its price.
+      if (ld.price !== undefined && ld.priceVatExcl !== undefined) hits.priceVatExcl = ld.priceVatExcl;
+      else hits.priceVatExcl = t.price !== undefined && t.price === hits.price ? t.priceVatExcl : false;
       return result(hits, warns.concat(fromText.warns), url);
     } catch (err) {
       return null;
@@ -1016,16 +1622,22 @@ globalThis.CarifyListing = (function () {
   // ---------------------------------------------------------------------------
 
   // Runs on the listing page in the user's browser and is serialised with Function.prototype.toString,
-  // so it must not use anything from this module. It collects schema.org JSON-LD (vehicle keys only,
-  // depth ≤ 4, ≤ 10 objects), the visible text, the page title and the URL, then opens the app with
-  // "#preis=<base64url(JSON)>". The JSON-LD is left out when the hash would get longer than the app
-  // reads (200'000 characters). No network requests and no injected scripts.
+  // so it must not use anything from this module. On a page that is not on AutoScout24 or Autolina it asks
+  // first. It collects schema.org JSON-LD (vehicle keys only, depth ≤ 4, ≤ 10 objects), the visible text
+  // without lines that hold an e-mail address or a phone number (they stay in the browser history with the
+  // link), the page title and the URL (no #fragment; on the two portals no query either), then opens the
+  // app with "#preis=<base64url(JSON)>". The JSON-LD is left out when the hash would get longer than the
+  // app reads (200'000 characters). No network requests and no injected scripts.
   function collectListing(app) {
     try {
+      var portal = /(^|\.)(autoscout24|autolina)\.ch$/.test(String(location.hostname || "").toLowerCase());
+      if (!portal && !confirm("Das ist kein Inserat von AutoScout24 oder Autolina. Trotzdem in der CARIFY-App öffnen?")) return;
       var types = /Car|Vehicle|Product|Offer|Motorcycle|MotorizedBicycle/;
-      var topKeys = ("@type name brand manufacturer model offers price priceCurrency mileageFromOdometer dateVehicleFirstRegistered " +
-        "productionDate vehicleModelDate fuelType vehicleEngine vehicleTransmission itemCondition").split(" ");
-      var innerKeys = "@type name price priceCurrency itemCondition value unitCode unitText enginePower".split(" ");
+      var topKeys = ("@type name brand manufacturer model offers price lowPrice highPrice priceCurrency priceSpecification " +
+        "valueAddedTaxIncluded mileageFromOdometer dateVehicleFirstRegistered productionDate vehicleModelDate fuelType vehicleEngine " +
+        "vehicleTransmission itemCondition").split(" ");
+      var innerKeys = ("@type name price lowPrice highPrice priceCurrency priceSpecification valueAddedTaxIncluded itemCondition " +
+        "value unitCode unitText enginePower").split(" ");
       var ld = [];
       var copy = function (v, keys, depth) {
         if (typeof v === "string") return v.slice(0, 200);
@@ -1042,30 +1654,41 @@ globalThis.CarifyListing = (function () {
         }
         return out;
       };
-      var visit = function (node, depth) {
+      // An object offered by an Offer ("itemOffered") gets that Offer as its "offers", so the price stays
+      // with its car.
+      var visit = function (node, depth, offer) {
         if (!node || typeof node !== "object" || depth > 4 || ld.length >= 10) return;
         if (Array.isArray(node)) {
-          for (var i = 0; i < node.length && i < 50; i++) visit(node[i], depth + 1);
+          for (var i = 0; i < node.length && i < 50; i++) visit(node[i], depth + 1, offer);
           return;
         }
         var type = node["@type"];
-        if (types.test(Array.isArray(type) ? type.join(" ") : String(type || ""))) ld.push(copy(node, topKeys, 0));
-        visit(node["@graph"], depth + 1);
-        visit(node.itemOffered, depth + 1);
+        type = Array.isArray(type) ? type.join(" ") : String(type || "");
+        if (types.test(type)) {
+          var item = copy(node, topKeys, 0);
+          if (offer && !item.offers) item.offers = offer;
+          ld.push(item);
+        }
+        visit(node["@graph"], depth + 1, null);
+        visit(node.mainEntity, depth + 1, null);
+        visit(node.itemOffered, depth + 1, /Offer/.test(type) ? copy(node, innerKeys, 1) : null);
       };
       var scripts = document.querySelectorAll('script[type="application/ld+json"]');
       for (var i = 0; i < scripts.length; i++) {
         try {
-          visit(JSON.parse(scripts[i].textContent), 0);
+          visit(JSON.parse(scripts[i].textContent), 0, null);
         } catch (e) {}
       }
+      // e-mail addresses; phone numbers in Swiss (044 123 45 67, 0800 123 456) and international
+      // (+41 44 123 45 67, 0041 …, +49 (0)89 …) formats
+      var contact = /@|(?:\+|\b00)[1-9]\d{0,2}[\s.\/-]{0,3}(?:\(0\)[\s.\/-]{0,3})?\d(?:[\s.\/-]{0,2}\d){6,12}|\b0\d{2}[\s.\/-]{0,3}\d{3}[\s.\/-]{0,3}\d{2}[\s.\/-]{0,3}\d{2}(?!\d)|\b0[89]\d{2}[\s.\/-]{0,3}\d{3}[\s.\/-]{0,3}\d{3}(?!\d)/;
       var lines = String((document.body && document.body.innerText) || "").split(/\r?\n/);
       var kept = [];
       for (var j = 0; j < lines.length; j++) {
         var line = lines[j].trim();
-        if (line && line.length <= 120) kept.push(line);
+        if (line && line.length <= 120 && !contact.test(line)) kept.push(line);
       }
-      var href = String(location.href);
+      var href = portal ? String(location.origin) + String(location.pathname) : String(location.href).split("#")[0];
       var payload = { v: 1, url: href.length <= 2000 ? href : "", title: String(document.title || "").slice(0, 200), ld: ld, text: kept.join("\n").slice(0, 12000) };
       var encode = function (data) {
         var json = JSON.stringify(data);
@@ -1157,6 +1780,7 @@ globalThis.CarifyListing = (function () {
     bookmarklet,
     hintsFromUrl,
     safeUrl,
+    cleanListingUrl,
     parseChf,
     parseKm,
     parseMonthYear,

@@ -484,13 +484,19 @@ globalThis.CarifyModel = (function () {
     return F.isNum(price) ? ceilChf(price * (1 + rate / 100)) : null;
   }
 
-  // Back from incl to excl: the whole amount that gives this incl amount (so 691 → 747 → 691),
-  // otherwise exact to the cent (amounts typed in incl. VAT).
+  // Back from incl to excl, so that vatIncl gives the incl amount again: the largest whole franc that
+  // gives it (691 → 747 → 691); if no whole franc does (vatIncl skips some amounts: 654 at 8.1 %), the
+  // largest cent amount that does (604.99 → 654, where 605 would give 655); for an amount with cents,
+  // which vatIncl never gives (typed in incl. VAT), the exact quotient to the cent. The same rule as the
+  // dealer wish in CarifyPricing (vatExclOf). Only these candidates can qualify: one step higher
+  // overshoots by more than round2 absorbs, and the floating-point floor is off by at most one step.
   function vatExcl(price, rate) {
     if (!F.isNum(price)) return null;
     const exact = price / (1 + rate / 100);
     const whole = Math.floor(exact + 1e-9);
-    for (const n of [whole, whole + 1]) if (vatIncl(n, rate) === price) return n;
+    for (const n of [whole + 1, whole]) if (vatIncl(n, rate) === price) return n;
+    const cents = Math.floor(exact * 100);
+    for (const c of [cents + 1, cents, cents - 1]) if (vatIncl(c / 100, rate) === price) return c / 100;
     return round2(exact);
   }
 

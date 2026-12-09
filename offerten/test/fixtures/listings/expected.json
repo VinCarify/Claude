@@ -1,0 +1,381 @@
+{
+  "_about": "Invented listing pages (Muster, Essai, Prova) as copied from AutoScout24.ch and Autolina.ch with Ctrl+A / Ctrl+C, and the vehicle the parser must read from each. No real listing, dealer, price, phone number or address. Read by test/listing.test.mjs.",
+  "as24-de-01-used-diesel": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/bmw-x3-xdrive-20d-muster-edition-00000001",
+    "note": "baseline: standard layout, service/warranty/MFK dates and km in the description, leasing calculator after the data",
+    "expected": {
+      "title": "BMW X3 xDrive 20d Muster Edition Steptronic",
+      "make": "BMW",
+      "isNew": false,
+      "firstReg": "2022-03",
+      "km": 48500,
+      "ps": 190,
+      "fuel": "diesel",
+      "gearbox": "automatic",
+      "price": 41900,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "as24-de-02-new-ev": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/volvo-ex30-single-motor-muster-plus-00000002",
+    "note": "new EV; first registration missing on purpose; dealer carousel heading not in the SIMILAR list",
+    "expected": {
+      "title": "Volvo EX30 Single Motor Extended Range Muster Plus",
+      "make": "Volvo",
+      "isNew": true,
+      "firstReg": "",
+      "km": 10,
+      "ps": 272,
+      "fuel": "electric",
+      "gearbox": "automatic",
+      "price": 39950,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "as24-de-03-phev-leasing-first": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/mercedes-benz-glc-300-e-4matic-amg-line-muster-00000003",
+    "note": "leasing offer block with 'Kilometer pro Jahr' before the data section",
+    "expected": {
+      "title": "Mercedes-Benz GLC 300 e 4MATIC AMG Line Muster",
+      "make": "Mercedes-Benz",
+      "isNew": false,
+      "firstReg": "2023-09",
+      "km": 23400,
+      "ps": 204,
+      "fuel": "phev",
+      "gearbox": "automatic",
+      "price": 58700,
+      "priceVatExcl": false,
+      "newPrice": 89650
+    }
+  },
+  "as24-de-04-commercial-excl": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/vw-caddy-cargo-2-0-tdi-muster-entry-00000004",
+    "note": "'Preis exkl. 8.1% MwSt' label line above the amount",
+    "expected": {
+      "title": "Volkswagen Caddy Cargo 2.0 TDI Muster Entry",
+      "make": "Volkswagen",
+      "isNew": false,
+      "firstReg": "2021-11",
+      "km": 61200,
+      "ps": 102,
+      "fuel": "diesel",
+      "gearbox": "manual",
+      "price": 21900,
+      "priceVatExcl": true,
+      "newPrice": null
+    }
+  },
+  "as24-de-05-price-on-request": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/porsche-911-carrera-4s-muster-00000005",
+    "note": "Preis auf Anfrage + Neupreis on its own line",
+    "expected": {
+      "title": "Porsche 911 Carrera 4S PDK Muster",
+      "make": "Porsche",
+      "isNew": false,
+      "firstReg": "2021-05",
+      "km": 21300,
+      "ps": 450,
+      "fuel": "petrol",
+      "gearbox": "automatic",
+      "price": null,
+      "priceVatExcl": false,
+      "newPrice": 214600
+    }
+  },
+  "as24-de-06-long-title": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/audi-a4-avant-40-tdi-quattro-muster-00000006",
+    "note": "title line > 90 characters (dealer free text); expected = the car, possibly shortened",
+    "expected": {
+      "title": "Audi A4 Avant 40 TDI quattro S line Muster Edition S-tronic (CH)",
+      "make": "Audi",
+      "isNew": false,
+      "firstReg": "2021-03",
+      "km": 72000,
+      "ps": 204,
+      "fuel": "diesel",
+      "gearbox": "automatic",
+      "price": 32800,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "as24-de-07-mhev-options": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/audi-a6-avant-40-tdi-quattro-sport-muster-00000007",
+    "note": "'Preis Sonderausstattung' row (labelled) after an unlabelled main price",
+    "expected": {
+      "title": "Audi A6 Avant 40 TDI quattro Sport Muster S tronic",
+      "make": "Audi",
+      "isNew": false,
+      "firstReg": "2022-06",
+      "km": 39900,
+      "ps": 204,
+      "fuel": "hybrid",
+      "gearbox": "automatic",
+      "price": 39800,
+      "priceVatExcl": false,
+      "newPrice": 92350
+    }
+  },
+  "as24-de-08-private-colon": {
+    "portal": "AutoScout24.ch de (mobile, privat)",
+    "url": "https://www.autoscout24.ch/de/d/toyota-auris-1-8-hybrid-muster-00000008",
+    "note": "private listing; description with service km before the data; 'Preis verhandelbar'",
+    "expected": {
+      "title": "Toyota Auris 1.8 Hybrid Muster Edition",
+      "make": "Toyota",
+      "isNew": false,
+      "firstReg": "2018-07",
+      "km": 112000,
+      "ps": 136,
+      "fuel": "hybrid",
+      "gearbox": "automatic",
+      "price": 9800,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "as24-de-09-price-drop": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/skoda-kodiaq-2-0-tsi-sportline-muster-00000009",
+    "note": "price drop: struck old price copied before the current price",
+    "expected": {
+      "title": "Skoda Kodiaq 2.0 TSI Sportline Muster 4x4 DSG",
+      "make": "Skoda",
+      "isNew": false,
+      "firstReg": "2020-10",
+      "km": 64500,
+      "ps": 190,
+      "fuel": "petrol",
+      "gearbox": "automatic",
+      "price": 27900,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "as24-fr-01-used-petrol": {
+    "portal": "AutoScout24.ch fr",
+    "url": "https://www.autoscout24.ch/fr/d/peugeot-3008-1-2-puretech-allure-essai-00000010",
+    "note": "fr labels: Première immatriculation, Transmission (drive), Expertisé/Dernière expertise",
+    "expected": {
+      "title": "Peugeot 3008 1.2 PureTech Allure Pack Essai EAT8",
+      "make": "Peugeot",
+      "isNew": false,
+      "firstReg": "2020-07",
+      "km": 54300,
+      "ps": 130,
+      "fuel": "petrol",
+      "gearbox": "automatic",
+      "price": 24900,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "as24-fr-02-ev-charge-power": {
+    "portal": "AutoScout24.ch fr",
+    "url": "https://www.autoscout24.ch/fr/d/renault-megane-e-tech-ev60-essai-00000011",
+    "note": "EV highlights block: 'Puissance de charge (AC/DC)' labels before 'Puissance'",
+    "expected": {
+      "title": "Renault Mégane E-Tech EV60 Optimum Charge Essai",
+      "make": "Renault",
+      "isNew": false,
+      "firstReg": "2023-03",
+      "km": 15800,
+      "ps": 220,
+      "fuel": "electric",
+      "gearbox": "automatic",
+      "price": 27400,
+      "priceVatExcl": false,
+      "newPrice": 47900
+    }
+  },
+  "as24-it-01-used-listino": {
+    "portal": "AutoScout24.ch it",
+    "url": "https://www.autoscout24.ch/it/d/fiat-500x-1-5-hybrid-dolcevita-prova-00000012",
+    "note": "'Prezzo di listino' = Italian for the new/list price",
+    "expected": {
+      "title": "Fiat 500X 1.5 Hybrid Dolcevita Prova DCT",
+      "make": "Fiat",
+      "isNew": false,
+      "firstReg": "2022-04",
+      "km": 33600,
+      "ps": 130,
+      "fuel": "hybrid",
+      "gearbox": "automatic",
+      "price": 18900,
+      "priceVatExcl": false,
+      "newPrice": 32400
+    }
+  },
+  "as24-it-02-new-hybrid": {
+    "portal": "AutoScout24.ch it",
+    "url": "https://www.autoscout24.ch/it/d/toyota-yaris-cross-1-5-hybrid-trend-prova-00000013",
+    "note": "new car, 'Altri veicoli di questo rivenditore' carousel with used cars",
+    "expected": {
+      "title": "Toyota Yaris Cross 1.5 Hybrid Trend Prova AWD-i",
+      "make": "Toyota",
+      "isNew": true,
+      "firstReg": "",
+      "km": 5,
+      "ps": 116,
+      "fuel": "hybrid",
+      "gearbox": "automatic",
+      "price": 33490,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "autolina-de-01-table-rows": {
+    "portal": "Autolina.ch de",
+    "url": "https://www.autolina.ch/de/vehicles/skoda-octavia/0000014",
+    "note": "two label/value pairs per table row (tab-separated cells)",
+    "expected": {
+      "title": "Skoda Octavia Combi 2.0 TDI Style Muster 4x4 DSG",
+      "make": "Skoda",
+      "isNew": false,
+      "firstReg": "2022-03",
+      "km": 48500,
+      "ps": 150,
+      "fuel": "diesel",
+      "gearbox": "automatic",
+      "price": 31900,
+      "priceVatExcl": false,
+      "newPrice": 52300
+    }
+  },
+  "autolina-de-02-unit-labels": {
+    "portal": "Autolina.ch de",
+    "url": "https://www.autolina.ch/de/vehicles/hyundai-tucson/0000015",
+    "note": "units in the labels; kW value without unit on the next line",
+    "expected": {
+      "title": "Hyundai Tucson 1.6 T-GDi Hybrid Muster Vertex 4WD",
+      "make": "Hyundai",
+      "isNew": false,
+      "firstReg": "2023-02",
+      "km": 18700,
+      "ps": 230,
+      "fuel": "hybrid",
+      "gearbox": "automatic",
+      "price": 33900,
+      "priceVatExcl": false,
+      "newPrice": 47990
+    }
+  },
+  "autolina-de-03-tageszulassung": {
+    "portal": "Autolina.ch de",
+    "url": "https://www.autolina.ch/de/vehicles/cupra-formentor/0000016",
+    "note": "Tageszulassung, 'CHF 36'900.- statt CHF 45'600.-' on one line",
+    "expected": {
+      "title": "Cupra Formentor 1.5 TSI DSG Muster Edition",
+      "make": "Cupra",
+      "isNew": false,
+      "firstReg": "2026-11",
+      "km": 15,
+      "ps": 150,
+      "fuel": "petrol",
+      "gearbox": "automatic",
+      "price": 36900,
+      "priceVatExcl": false,
+      "newPrice": 45600
+    }
+  },
+  "autolina-fr-01-used-diesel": {
+    "portal": "Autolina.ch fr",
+    "url": "https://www.autolina.ch/fr/vehicles/vw-tiguan/0000017",
+    "note": "fr Autolina, labels on own lines, 'Transmission: Intégrale'",
+    "expected": {
+      "title": "Volkswagen Tiguan 2.0 TDI Highline Essai 4Motion DSG",
+      "make": "Volkswagen",
+      "isNew": false,
+      "firstReg": "2019-06",
+      "km": 98000,
+      "ps": 150,
+      "fuel": "diesel",
+      "gearbox": "automatic",
+      "price": 26500,
+      "priceVatExcl": false,
+      "newPrice": 54800
+    }
+  },
+  "autolina-fr-02-commercial-ht": {
+    "portal": "Autolina.ch fr",
+    "url": "https://www.autolina.ch/fr/vehicles/ford-transit-custom/0000018",
+    "note": "HT price first, TTC second",
+    "expected": {
+      "title": "Ford Transit Custom Fourgon 2.0 EcoBlue Trend Essai",
+      "make": "Ford",
+      "isNew": false,
+      "firstReg": "2022-09",
+      "km": 41000,
+      "ps": 170,
+      "fuel": "hybrid",
+      "gearbox": "automatic",
+      "price": 32900,
+      "priceVatExcl": true,
+      "newPrice": null
+    }
+  },
+  "as24-de-10-used-ev": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/hyundai-ioniq-5-77-kwh-muster-00000019",
+    "note": "used EV with battery/charging lines and numbers everywhere",
+    "expected": {
+      "title": "Hyundai IONIQ 5 77 kWh Vertex Muster AWD",
+      "make": "Hyundai",
+      "isNew": false,
+      "firstReg": "2022-08",
+      "km": 36900,
+      "ps": 325,
+      "fuel": "electric",
+      "gearbox": "automatic",
+      "price": 34900,
+      "priceVatExcl": false,
+      "newPrice": 66900
+    }
+  },
+  "as24-de-11-dealer-brand-line": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/mercedes-benz-a-200-progressive-muster-00000020",
+    "note": "certified-dealer badge line that starts with the brand before the title",
+    "expected": {
+      "title": "Mercedes-Benz A 200 Progressive Muster 7G-DCT",
+      "make": "Mercedes-Benz",
+      "isNew": false,
+      "firstReg": "2021-04",
+      "km": 39800,
+      "ps": 163,
+      "fuel": "petrol",
+      "gearbox": "automatic",
+      "price": 26900,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "as24-de-12-new-badge-only": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/kia-sportage-1-6-t-gdi-phev-muster-00000021",
+    "note": "condition only as a badge; 'Neues Fahrzeug'; km 0",
+    "expected": {
+      "title": "Kia Sportage 1.6 T-GDi PHEV Muster GT-Line AWD",
+      "make": "Kia",
+      "isNew": true,
+      "firstReg": "",
+      "km": 0,
+      "ps": 265,
+      "fuel": "phev",
+      "gearbox": "automatic",
+      "price": 46950,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  }
+}

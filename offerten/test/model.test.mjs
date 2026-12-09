@@ -258,6 +258,84 @@ test("contract VAT switch converts all amounts exactly and back", () => {
   }
 });
 
+test("vatExcl gives every whole incl. amount back: the largest whole franc, else the largest cent amount", () => {
+  // All excl. amounts in cents that vatIncl turns into `incl`, by brute force around incl / (1 + rate).
+  const sources = (incl, rate) => {
+    const out = [];
+    const lo = Math.floor(((incl - 1) / (1 + rate / 100)) * 100) - 3;
+    const hi = Math.ceil((incl / (1 + rate / 100)) * 100) + 3;
+    for (let c = lo; c <= hi; c++) if (M.vatIncl(c / 100, rate) === incl) out.push(c);
+    return out;
+  };
+  for (const rate of [8.1, 7.7, 2.6]) {
+    let covered = 0;
+    let noWhole = 0;
+    for (let x = 100; x <= 3000; x++) {
+      const at = `${x} at ${rate} %`;
+      const cents = sources(x, rate);
+      if (!cents.length) continue; // no excl. amount gives x: nothing to come back to
+      covered += 1;
+      const wholes = cents.filter((c) => c % 100 === 0);
+      if (!wholes.length) noWhole += 1;
+      const excl = M.vatExcl(x, rate);
+      assert.equal(M.vatIncl(excl, rate), x, at);
+      assert.equal(excl, Math.max(...(wholes.length ? wholes : cents)) / 100, at);
+    }
+    assert.equal(covered, 2901, `${rate} %: some excl. amount gives every whole amount`);
+    assert.ok(noWhole > 50, `${rate} %: vatIncl skips whole amounts (${noWhole})`);
+  }
+  // These came back one franc higher: the quotient rounded to the cent overshoots (605 x 1.081 = 654.005).
+  for (const [incl, rate, excl] of [[654, 8.1, 604.99], [147, 8.1, 135.98], [1082, 8.1, 1000.92], [224, 7.7, 207.98], [826, 7.7, 766.94]]) {
+    assert.equal(M.vatExcl(incl, rate), excl, `${incl} at ${rate} %`);
+    assert.equal(M.vatIncl(excl, rate), incl, `${incl} at ${rate} %`);
+  }
+  // unchanged: whole francs where one fits, the exact quotient for amounts with cents, null for no number
+  assert.equal(M.vatExcl(747, 8.1), 691);
+  assert.equal(M.vatExcl(748, 8.1), 691.95);
+  assert.equal(M.vatExcl(747.5, 8.1), 691.49);
+  assert.equal(M.vatExcl(0, 8.1), 0);
+  assert.equal(M.vatExcl(500, 0), 500);
+  for (const junk of [null, undefined, "747", NaN, Infinity]) assert.equal(M.vatExcl(junk, 8.1), null);
+});
+
+test("contract VAT switch: every whole amount typed incl. VAT comes back after excl. and incl. again", () => {
+  const s = settingsWithTeam();
+  const doc = M.newDocument("contract", s, "2026-10-24");
+  const c = doc.contract;
+  for (const rate of [8.1, 7.7]) {
+    for (let x = 100; x <= 3000; x++) {
+      const at = `${x} at ${rate} %`;
+      c.vatMode = "incl";
+      Object.assign(c, { insuranceSurcharge: x, packageSurcharge: x + 1, downPayment: x * 10 });
+      Object.assign(c.items[0], { rate: x, extraKmRate: 0.54 });
+      M.setContractVat(doc, "excl", rate);
+      assert.equal(c.vatMode, "excl", at);
+      M.setContractVat(doc, "incl", rate);
+      assert.deepEqual([c.items[0].rate, c.insuranceSurcharge, c.packageSurcharge, c.downPayment], [x, x, x + 1, x * 10], at);
+    }
+  }
+  c.vatMode = "incl";
+  c.items[0].rate = 654;
+  M.setContractVat(doc, "excl", 8.1);
+  assert.equal(c.items[0].rate, 604.99); // 605 would come back as 655
+});
+
+test("vatExcl follows the same rule as the dealer wish of the Preisschätzung (excl. amount of D)", () => {
+  // On the term of a dealer wish, CarifyPricing sets D incl. = wish and D excl. by the same rule.
+  const car = { price: 30000, firstReg: "2022-01", km: 40000, ps: 150, fuel: "petrol" };
+  let compared = 0;
+  for (const rate of [8.1, 7.7]) {
+    for (let wish = 100; wish <= 3000; wish += rate === 8.1 ? 1 : 7) {
+      const options = { start: "2026-12-09", vatRate: rate, kmPerMonth: 1000, terms: [12], dealerRequest: { term: 12, dIncl: wish } };
+      const row = P.estimate(car, options).rows[0];
+      if (row.dIncl !== wish) continue; // a wish outside the allowed factor is not applied
+      compared += 1;
+      assert.equal(row.dExcl, M.vatExcl(wish, rate), `${wish} at ${rate} %`);
+    }
+  }
+  assert.ok(compared > 3000, `${compared} wishes`);
+});
+
 test("insurance upgrade note sits under the model", () => {
   const s = settingsWithTeam();
   const doc = offerFixture(s);

@@ -53,14 +53,27 @@ So kommt das Inserat in die App:
    Preis, Erstzulassung, km, PS, Treibstoff, Getriebe und Neupreis heraus. Der eingefügte Text wird nicht gespeichert.
 2. **Lesezeichen-Knopf** «CARIFY Preis»: einmal in die Lesezeichenleiste ziehen, dann auf dem Inserat anklicken – die
    Schätzung öffnet sich schon ausgefüllt in einem neuen Tab. Nur am Computer und nur mit der Online-Version (https).
-3. **Link**: wird beim Fahrzeug gespeichert und in die Offerte übernommen; Marke und Modell liest die App wenn möglich
-   aus dem Link. Den Rest füllst du von Hand aus, z. B. am Handy.
+   In der App selbst zeigt ein Klick auf den Knopf nur einen Hinweis (auch mit der mittleren Maustaste) – er ist zum
+   Ziehen da.
+3. **Link**: wird beim Fahrzeug gespeichert und in die Offerte übernommen – ohne `#…`-Teil und ohne Tracking-Parameter;
+   Marke und Modell liest die App wenn möglich aus dem Link. Den Rest füllst du von Hand aus, z. B. am Handy. Führt der
+   Link nicht zu AutoScout24 oder Autolina, steht unter dem Feld «Link führt nicht zu AutoScout24 oder Autolina – bitte
+   prüfen.» und die Kurzübersicht zeigt, wohin er führt.
+
+Ist schon ein Auto erfasst (mit Link oder mit Händler-Wunsch) und du fügst den Link eines anderen Inserats ein, fragt die
+App, ob sie die Felder leeren soll: OK = neues Auto (Felder und Händler-Wunsch leer), Abbrechen = gleiches Auto, nur der
+Link kommt dazu. Erstzulassung geht auch kurz: `06.24` = 06.2024 (zweistellige Jahre bis nächstes Jahr = 20xx, sonst 19xx).
 
 **Warum holt die App das Inserat nicht selbst?** AutoScout24 und Autolina sperren automatische Abrufe von Servern, und
 die App ruft absichtlich keine fremden Seiten ab (kein Server, CSP `connect-src 'self'`). Darum werden die Daten im
-eigenen Browser gelesen: Der Lesezeichen-Knopf sammelt auf der Inseratsseite die Fahrzeugangaben und öffnet die App mit
-diesen Daten im URL-Hash (`#preis=…`). Der Hash geht nie an einen Server – die App liest ihn, prüft jeden Wert und
-entfernt ihn sofort aus der Adresszeile.
+eigenen Browser gelesen: Der Lesezeichen-Knopf nimmt auf der Seite, auf der du klickst, die Fahrzeugangaben und den
+sichtbaren Text – Zeilen mit Telefonnummer oder E-Mail lässt er weg – und öffnet die App mit diesen Daten im URL-Hash
+(`#preis=…`). Ist die Seite nicht von AutoScout24 oder Autolina, fragt er zuerst nach. Der Hash geht nie an einen
+Server: Die App nimmt ihn beim Start sofort aus der Adresszeile, prüft jeden Wert und speichert nur die erkannten
+Fahrzeugwerte, nie den Text. Den Verlauf des Browsers kann sie nicht leeren – dort bleibt die geöffnete Adresse wie jede
+besuchte Seite (bei Bedarf den Eintrag im Verlauf löschen). Darum den Knopf nur auf Inseraten anklicken. Bringt er weder
+Preis noch Bezeichnung mit, bleibt die Schätzung, wie sie ist, und die App meldet «Inserat-Daten konnten nicht gelesen
+werden.».
 
 **So wird gerechnet** (pro Monat und Laufzeit, Details in `public/lib/pricing.js`):
 
@@ -123,7 +136,9 @@ Das Repo ist **öffentlich**. Darum:
   `test/fixtures/settings.fake.json` und `test/fixtures/pricing.fake.json` (fiktiv, erfundene Zahlen).
 - Firmendaten stehen in der Einstellungs-Datei (`carify-einstellungen*.json`, `*.local.json` sind in `.gitignore`).
 - Margen, Kostensätze und Versicherung der Preisschätzung kommen nur über die Kalkulations-Datei in den Browser;
-  im Code stehen nur Beispielwerte.
+  im Code stehen nur Beispielwerte. Die `.gitignore` im Wurzelordner des Repos hält Kalkulations-, Einstellungs-,
+  Design- und Entwürfe-Dateien in jedem Ordner und in den üblichen Schreibweisen heraus (`carify-preisschaetzung*.json`,
+  `Carify-Preisschätzung*.JSON` …); die Test-Fixtures (`*.fake.json`) sind davon nicht betroffen.
 - Die App sendet nichts ins Internet (CSP `default-src 'self'`, Schrift Inter lokal unter `public/fonts/`, SIL OFL).
 
 ## Einstellungs-Datei

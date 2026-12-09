@@ -216,8 +216,19 @@ globalThis.CarifyPricing = (function () {
   const rangeText = (r) => (r[0] < 0 ? `${fmt(r[0])} bis ${fmt(r[1])}` : `${fmt(r[0])}–${fmt(r[1])}`);
   const orText = (list) => `${list.slice(0, -1).join(", ")} oder ${list[list.length - 1]}`;
 
+  // A key name from an import file in an error text. Each run of hidden characters (HIDDEN) shows as one
+  // U+FFFD, so nothing turns the text around and a stray invisible character in a known name (a
+  // zero-width space after "paymentFeePct") stays visible. A long name is cut to 40 characters, the last
+  // one U+2026 (counted in code points, so an emoji is never split); an empty name shows as U+00AB U+00BB.
+  function shownName(name) {
+    const chars = Array.from(String(name).replace(HIDDEN, "\ufffd"));
+    if (!chars.length) return "\u00ab\u00bb";
+    return chars.length > 40 ? `${chars.slice(0, 39).join("")}\u2026` : chars.join("");
+  }
+
+  // At most 10 names, then "(+n weitere)".
   function nameList(names) {
-    const shown = names.slice(0, 10).join(", ");
+    const shown = names.slice(0, 10).map(shownName).join(", ");
     return names.length > 10 ? `${shown} (+${fmt(names.length - 10)} weitere)` : shown;
   }
 
@@ -262,17 +273,20 @@ globalThis.CarifyPricing = (function () {
     return best;
   }
 
-  // Labels are shown in the UI: one line, at most 80 characters. Control characters and whitespace
-  // collapse to one space, a lone surrogate becomes U+FFFD and an emoji at the cut is dropped whole,
-  // so the label is well-formed text that stays the same through export and import.
+  // Labels are shown in the UI: one line, at most 80 characters, visible text only. Control characters
+  // and whitespace collapse to one space; format, invisible and bidi characters (HIDDEN) are dropped,
+  // except the joiners and variation selectors that belong to an emoji; a lone surrogate becomes
+  // U+FFFD. The cut drops half a surrogate pair and a joiner left at the end, so the label is
+  // well-formed text that stays the same through export and import.
   function cleanLabel(value) {
     if (typeof value !== "string") return "";
     let s = value
       .replace(/\p{Cs}/gu, "\ufffd")
       .replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+      .replace(EMOJI_OR_HIDDEN, (match, emoji) => emoji || "")
       .replace(/\s+/g, " ")
       .trim();
-    if (s.length > 80) s = s.slice(0, /[\ud800-\udbff]/.test(s[79]) ? 79 : 80);
+    if (s.length > 80) s = s.slice(0, /[\ud800-\udbff]/.test(s[79]) ? 79 : 80).replace(/\u200d+$/, "");
     return s.trim();
   }
 
@@ -281,6 +295,14 @@ globalThis.CarifyPricing = (function () {
   // the host is [a-z0-9.-] with an optional port, so there is no user info. The scheme is written in
   // lower case. The same rule as CarifyListing.safeUrl (copied: this file has no dependencies).
   const URL_UNSAFE = /[\s\\\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u;
+  // The same class without whitespace and backslash: control, format, invisible and bidi characters and
+  // lone surrogates. Text from an import file never reaches the UI with them (cleanLabel, shownName).
+  const HIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]+/gu;
+  // An emoji with its skin tone or variation selector, joined by U+200D to the next ones (family,
+  // heart with U+FE0F, thumbs up with a skin tone): kept whole in a label (group 1), any other run of
+  // HIDDEN characters is dropped.
+  const EMOJI = /\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|[\ufe0e\ufe0f])?/u.source;
+  const EMOJI_OR_HIDDEN = new RegExp(`(${EMOJI}(?:\\u200d${EMOJI})*)|${HIDDEN.source}`, "gu");
 
   function safeUrl(value) {
     if (typeof value !== "string") return "";
@@ -612,12 +634,21 @@ globalThis.CarifyPricing = (function () {
   // Estimate
   // ---------------------------------------------------------------------------
 
+  // The car's name as the offer and the dealer text show it: one line of visible text. Line breaks and
+  // tabs become spaces; control, format, bidi and invisible characters and lone surrogates (HIDDEN) go,
+  // so no override can make "0099 FHC" read "CHF 9900". At most 200 characters, never half an emoji at
+  // the end. The app's fields follow the same rule.
+  function visibleTitle(value) {
+    if (typeof value !== "string") return "";
+    const s = value.replace(/[\t\n\v\f\r\u0085\u2028\u2029]/g, " ").replace(HIDDEN, "").trim().slice(0, 200);
+    return (/[\ud800-\udbff]$/.test(s) ? s.slice(0, -1) : s).trim();
+  }
+
   function readVehicle(raw) {
-    const text = (key, max) => (typeof own(raw, key) === "string" ? own(raw, key).trim().slice(0, max) : "");
     const reg = regOf(own(raw, "firstReg"));
     const km = num(own(raw, "km"));
     return {
-      title: text("title", 200),
+      title: visibleTitle(own(raw, "title")),
       isNew: own(raw, "isNew") === true,
       firstReg: reg ? `${reg.y}-${pad(reg.m)}` : "",
       km: km !== null && km >= 0 && km <= MAX_KM ? km : null,
