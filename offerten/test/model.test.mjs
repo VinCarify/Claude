@@ -342,7 +342,7 @@ test("insurance upgrade note sits under the model", () => {
   doc.offer.insuranceDisplay = "note";
   let v = M.offerView(doc, s).vehicles[0];
   assert.ok(v.insuranceNotes.length >= 1);
-  assert.match(v.insuranceNotes[0], /^Versicherungs-Upgrade \+ \d+ CHF/);
+  assert.match(v.insuranceNotes[0], /^Versicherungs-Upgrade \+\u00a0\d+\u00a0CHF/);
   doc.offer.vehicles[0].rows.forEach((r) => (r.insurance = 40));
   v = M.offerView(doc, s).vehicles[0];
   assert.deepEqual(plain(v.insuranceNotes), [`Versicherungs-Upgrade +${NB}40${NB}CHF`]);
@@ -538,6 +538,277 @@ test("design package only changes the branding and keeps team, catalog and texts
   assert.throws(() => M.mergeDesign(base, { schema: "carify-offerten/1", branding: {} }), /Design-Paket/);
   assert.equal(M.mergeSettings({ schema: "carify-offerten/1", branding: { coverLayout: "x" } }).branding.coverLayout, "bottom");
   assert.equal(M.designPackage(next).schema, "carify-offerten-design/1");
+});
+
+// ---------------------------------------------------------------------------
+// Italian documents
+// ---------------------------------------------------------------------------
+
+// Every string of a text set with its path ("included[1].title"); lists by index.
+function textLeaves(value, at = "") {
+  if (typeof value === "string") return [[at, value]];
+  if (Array.isArray(value)) return value.flatMap((v, i) => textLeaves(v, `${at}[${i}]`));
+  if (value && typeof value === "object") return Object.keys(value).flatMap((k) => textLeaves(value[k], at ? `${at}.${k}` : k));
+  return [];
+}
+
+test("Italian default texts have exactly the keys, lists, placeholders and markup of the German ones", () => {
+  const { de, it } = plain(D.settings().texts);
+  assert.deepEqual(Object.keys(plain(D.settings().texts)), ["de", "fr", "it", "en"]);
+  // the same nesting and the same list lengths, key by key (no key more, none missing)
+  const shape = (v) => (Array.isArray(v) ? v.map(shape) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, shape(v[k])])) : typeof v);
+  assert.deepEqual(shape(it), shape(de));
+  const placeholders = (s) => (s.match(/\{\{\s*[\w.]+\s*\}\}/g) || []).map((p) => p.replace(/\s+/g, "")).sort();
+  const markup = (s) => ({
+    bold: (s.match(/\*\*/g) || []).length,
+    paragraphs: s.split(/\n\s*\n/).length,
+    lines: s.split("\n").length,
+    bullets: (s.match(/^\s*[•\-–]\s/gm) || []).length,
+  });
+  const itLeaves = new Map(textLeaves(it));
+  const deLeaves = textLeaves(de);
+  assert.equal(itLeaves.size, deLeaves.length);
+  // filled where German is filled; only "contractEach" ("je " in front of the km) stays empty, as in French and English
+  const empty = (leaves) => leaves.filter(([, text]) => !text.trim()).map(([path]) => path).sort();
+  assert.deepEqual(empty([...itLeaves]), [...empty(deLeaves), "contractEach"].sort());
+  assert.equal(plain(D.settings().texts.fr).contractEach, "");
+  const same = [];
+  for (const [path, deText] of deLeaves) {
+    const itText = itLeaves.get(path);
+    assert.equal(typeof itText, "string", path);
+    assert.deepEqual(placeholders(itText), placeholders(deText), `placeholders of ${path}`);
+    assert.deepEqual(markup(itText), markup(deText), `markup of ${path}`);
+    if (deText && itText === deText) same.push(path);
+  }
+  // only names and labels that are the same in Italian
+  assert.deepEqual(same.sort(), ["colKm", "colPlan", "contractFieldPlan", "contractSignCarify", "whyChart.items[0].label", "whyChart.items[4].label"]);
+  // no German left in the Italian texts
+  const german = /(?<!\p{L})(und|der|die|das|für|mit|pro|Sie|Ihre?|Fahrzeuge?|Monate?|Tage|Vertrag|Offerte|Versicherung|Laufzeit|inkl|exkl|MwSt|Abo)(?!\p{L})/u;
+  for (const [path, text] of itLeaves) assert.doesNotMatch(text, german, path);
+});
+
+test("a settings file with texts de/fr/en only keeps them and gets the Italian defaults", () => {
+  const file = {
+    schema: "carify-offerten/1",
+    texts: {
+      de: { letterTitle: "Eigene Offerte", footerClaim: "Eigener Claim", bestPriceTitle: "Eigener Bestpreis", options: [{ title: "OPTION", price: "", text: "", bullets: [] }] },
+      fr: { letterTitle: "Offre maison" },
+      en: { letterTitle: "Own offer" },
+    },
+  };
+  const s = M.mergeSettings(file);
+  assert.deepEqual(Object.keys(plain(s.texts)), ["de", "fr", "it", "en"]);
+  assert.equal(s.texts.de.letterTitle, "Eigene Offerte");
+  assert.equal(s.texts.de.footerClaim, "Eigener Claim");
+  assert.equal(s.texts.fr.letterTitle, "Offre maison");
+  assert.equal(s.texts.en.letterTitle, "Own offer");
+  assert.deepEqual(plain(s.texts.it), plain(D.settings().texts.it));
+  // Italian documents use the Italian defaults, never the German texts of the file
+  const it = M.texts(s, "it");
+  assert.equal(it.letterTitle, "La Sua offerta");
+  assert.equal(it.footerClaim, "");
+  assert.equal(it.bestPriceTitle, "");
+  assert.deepEqual(plain(it.options), []);
+  assert.equal(M.texts(s, "de").footerClaim, "Eigener Claim");
+  // unusable Italian texts in a file: the defaults stay, the other languages are kept
+  for (const broken of [null, "testo", 5, [], [{ letterTitle: "x" }]]) {
+    const b = M.mergeSettings({ ...file, texts: { ...file.texts, it: broken } });
+    assert.deepEqual(plain(b.texts.it), plain(D.settings().texts.it), JSON.stringify(broken));
+    assert.equal(b.texts.de.letterTitle, "Eigene Offerte", JSON.stringify(broken));
+    assert.equal(b.texts.fr.letterTitle, "Offre maison", JSON.stringify(broken));
+  }
+  // own Italian texts in a file are used, missing Italian keys keep the Italian defaults
+  const own = M.mergeSettings({ ...file, texts: { ...file.texts, it: { letterTitle: "La nostra offerta" } } });
+  assert.equal(M.texts(own, "it").letterTitle, "La nostra offerta");
+  assert.equal(M.texts(own, "it").coverClaim, D.settings().texts.it.coverClaim);
+  // older settings without texts get all four languages
+  assert.deepEqual(Object.keys(plain(M.mergeSettings({ schema: "carify-offerten/1" }).texts)), ["de", "fr", "it", "en"]);
+});
+
+test("export and import keep the Italian texts (also edited ones)", () => {
+  // like «Einstellungen exportieren» → file → «Einstellungen importieren»
+  const s = M.mergeSettings({ schema: "carify-offerten/1", texts: { de: { letterTitle: "Eigene Offerte" } } });
+  s.texts.it.letterTitle = "La Sua offerta personale";
+  s.texts.it.usps = s.texts.it.usps.slice(0, 2);
+  s.texts.it.whyChart.items[3].label = "Auto in abbonamento";
+  const file = JSON.parse(JSON.stringify({ ...s, label: "CARIFY" }));
+  assert.deepEqual(Object.keys(file.texts), ["de", "fr", "it", "en"]);
+  const back = M.mergeSettings(file);
+  assert.deepEqual(plain(back.texts), plain(s.texts));
+  assert.equal(M.texts(back, "it").letterTitle, "La Sua offerta personale");
+  assert.equal(M.texts(back, "it").usps.length, 2);
+  assert.equal(M.texts(back, "de").letterTitle, "Eigene Offerte");
+});
+
+test("Italian offer: salutation, wording, validity, VAT and amounts", () => {
+  const s = settingsWithTeam();
+  const doc = offerFixture(s);
+  doc.lang = "it";
+  assert.equal(M.normalizeDocument(M.clone(doc), s).lang, "it"); // Italian drafts stay Italian
+  const t = M.texts(s, "it");
+  assert.equal(M.salutation(doc, t), "Gentile signora Muster,");
+  doc.contact.salutation = "Herr";
+  assert.equal(M.salutation(doc, t), "Gentile signor Muster,");
+  doc.contact.salutation = "";
+  assert.equal(M.salutation(doc, t), "Gentili signore e signori,");
+  doc.contact.salutation = "Frau";
+  doc.offer.vatMode = "both";
+  doc.offer.insuranceDisplay = "note";
+  doc.offer.privateSurcharge = 1250;
+  let view = M.offerView(doc, s);
+  assert.equal(view.vars.briefanrede, "Gentile signora Muster,");
+  assert.equal(view.vars.anrede, "Signora");
+  assert.equal(view.vars.zum_fahrzeug, "per il veicolo desiderato");
+  assert.equal(view.vars.datum, "24.10.2026");
+  assert.equal(view.vars.gueltig_bis, "29.10.2026");
+  assert.equal(view.footnotes[0],
+    "Questa offerta indicativa è valida per 5 giorni (fino al 29.10.2026). Prezzi IVA esclusa e IVA 8.1% inclusa.\n" +
+    "I veicoli non vengono riservati automaticamente. Dopo la scadenza i prezzi possono variare.");
+  assert.deepEqual(plain(view.footnotes.slice(1)), ["* Durata minima in mesi, poi disdicibile di mese in mese", "** Chilometri al mese"]);
+  assert.deepEqual(plain(view.contents), ["Perché un’auto aziendale in abbonamento?", "Offerta"]);
+  assert.deepEqual(plain(view.notes), [`In caso di prenotazione privata si aggiunge un supplemento di CHF${NB}1’250 al mese.`]);
+  assert.deepEqual(plain(view.vehicles[0].insuranceNotes), [`Upgrade assicurativo +${NB}30${NB}CHF (12 mesi)`]);
+  assert.equal(M.richText(view.t.letterBody, view.vars, { inhalt: view.contents })[0].lines[0][0].text, "Gentile signora Muster,");
+  doc.offer.indicative = false;
+  doc.offer.vatMode = "incl";
+  doc.offer.vehicles.push(Object.assign(M.newVehicle(s), { model: "Secondo veicolo" }));
+  view = M.offerView(doc, s);
+  assert.match(view.footnotes[0], /^Questa offerta è valida per 5 giorni \(fino al 29\.10\.2026\)\. Tutti i prezzi IVA inclusa\.\n/);
+  assert.equal(view.vars.zum_fahrzeug, "per i veicoli desiderati");
+});
+
+test("Italian contract: wording, month names, amounts and notice period", () => {
+  const s = settingsWithTeam();
+  const doc = M.newDocument("contract", s, "2026-10-24");
+  doc.lang = "it";
+  Object.assign(doc.contract, { number: "0123456", start: "2026-11-01", km: 2500, months: 12, insurance: "OPTIMUM", insuranceSurcharge: 75, packageType: "Flex", packageSurcharge: 29 });
+  Object.assign(doc.contract.items[0], { model: "Modello A", rate: 1230 });
+  let view = M.contractView(doc, s);
+  let text = JSON.stringify(plain(view.rateBlocks));
+  assert.equal(view.subtitle, "Contratto n. 0123456");
+  assert.equal(view.intro, "CARIFY mette a disposizione dell’abbonato i seguenti veicoli:");
+  assert.deepEqual(plain(view.grid.map((g) => g.label)),
+    ["Modello del veicolo", "Inizio previsto dell’abbonamento", "Pacchetto km al mese", "Durata minima in mesi", "Pacchetto assicurativo", "Tipo di pacchetto"]);
+  assert.deepEqual(plain(view.grid.map((g) => g.lines[0])), ["Modello A", "01.11.2026", "2’500", "12", "OPTIMUM (+75 CHF)", "Flex (+29 CHF)"]);
+  assert.ok(text.includes(`"text":"CHF${NB}1’230 al mese","bold":true`), text);
+  assert.ok(text.includes("(IVA esclusa)"));
+  assert.ok(text.includes(`CHF${NB}0.50 per km`));
+  assert.ok(text.includes("per l’upgrade assicurativo"));
+  assert.ok(text.includes("per il pacchetto Flex"));
+  assert.ok(text.includes("con un preavviso di 14 giorni per la fine di un mese di abbonamento"));
+  assert.equal(view.signDate, "24.10.2026");
+
+  doc.contract.startMonthOnly = true;
+  doc.contract.vatMode = "incl";
+  doc.contract.items[0].qty = 2;
+  doc.contract.downPayment = 5000;
+  view = M.contractView(doc, s);
+  text = JSON.stringify(plain(view.rateBlocks));
+  assert.equal(view.grid[0].lines[0], "2x Modello A");
+  assert.equal(view.grid[1].lines[0], "novembre 2026");
+  assert.equal(view.grid[2].lines[0], "2’500"); // no "je" in front, unlike German
+  assert.ok(text.includes("Per ogni veicolo il canone ammonta a"));
+  assert.ok(text.includes("(IVA inclusa)"));
+  assert.ok(text.includes(`un anticipo di "},{"text":"CHF${NB}5’000","bold":true`));
+
+  // several models: compact table with Italian headers and month names
+  doc.contract.items.push(Object.assign(M.newContractItem(s), { qty: 1, model: "Modello B", rate: 949, extraKmRate: 0.6, start: "2027-02-01", plan: "Fix" }));
+  view = M.contractView(doc, s);
+  text = JSON.stringify(plain(view.rateBlocks));
+  assert.deepEqual(plain(view.table.columns.map((c) => c.label)),
+    ["Quantità", "Modello del veicolo", "Inizio previsto dell’abbonamento", "Fix / Flex", "Canone (IVA inclusa)", "Km suppl. (CHF/km)"]);
+  assert.deepEqual(plain(view.table.rows[0]), ["2", "Modello A", "novembre 2026", "–", `CHF${NB}1’230`, `CHF${NB}0.50`]);
+  assert.deepEqual(plain(view.table.rows[1]), ["1", "Modello B", "febbraio 2027", "Fix", `CHF${NB}949`, `CHF${NB}0.60`]);
+  assert.ok(text.includes("indicati nella tabella qui sopra"));
+  assert.ok(text.includes("sono fatturati per km alla riconsegna (IVA inclusa) secondo la tabella."));
+
+  doc.contract.kind = "adjustment";
+  view = M.contractView(doc, s);
+  assert.equal(view.subtitle, "Contratto n. 0123456 – modifica");
+  assert.equal(view.intro, "La modifica riguarda i seguenti veicoli:");
+  assert.equal(view.table.columns[2].label, "Fine della durata minima");
+  doc.contract.kind = "takeover";
+  view = M.contractView(doc, s);
+  assert.equal(view.subtitle, "Modifica del contratto");
+  assert.equal(view.intro, "L’abbonato subentra nei seguenti abbonamenti esistenti:");
+});
+
+// Bug: the adjustment label "Durata minima fino al" read "Durata minima fino al novembre 2026" with a
+// month-only start (Italian: "fino al 01.11.2026", but "fino a novembre"). Every label in front of the
+// start has to fit a day and a month alike.
+test("Italian start labels read correctly with a day and with a month-only start", () => {
+  const s = settingsWithTeam();
+  const doc = M.newDocument("contract", s, "2026-10-24");
+  doc.lang = "it";
+  Object.assign(doc.contract, { number: "0123456", start: "2026-11-01", km: 2500, months: 12 });
+  Object.assign(doc.contract.items[0], { model: "Modello A", rate: 1230 });
+  const labels = {};
+  for (const kind of ["new", "adjustment", "takeover"]) {
+    doc.contract.kind = kind;
+    for (const monthOnly of [false, true]) {
+      doc.contract.startMonthOnly = monthOnly;
+      const start = M.contractView(doc, s).grid[1];
+      assert.equal(start.lines[0], monthOnly ? "novembre 2026" : "01.11.2026", `${kind}, month only: ${monthOnly}`);
+      assert.doesNotMatch(start.label, /(?<!\p{L})(a|al|da|dal|il|entro)$/u, `${kind}: «${start.label}» ends in a preposition`);
+      labels[kind] = start.label;
+    }
+  }
+  assert.deepEqual(labels, { new: "Inizio previsto dell’abbonamento", adjustment: "Fine della durata minima", takeover: "Data della modifica" });
+});
+
+// The Italian texts follow the typography of the other languages in defaults.js: ’ as apostrophe,
+// «…» without inner spaces, "24h" as in "24h Pannendienst", no space in front of : ; ? ! %, and no
+// hidden or non-breaking spaces (amounts get theirs from CarifyFormat).
+test("Italian texts use the typography of the other languages", () => {
+  const { it } = plain(D.settings().texts);
+  const leaves = textLeaves(it);
+  for (const [path, text] of leaves) {
+    assert.doesNotMatch(text, /['"„“”‚‘]/, `apostrophe or quotes in ${path}`);
+    assert.doesNotMatch(text, /«\s|\s»/, `space inside «» in ${path}`);
+    assert.doesNotMatch(text, /(?![\n ])[\p{Cc}\p{Cf}\p{Zs}]/u, `hidden or special space in ${path}`);
+    assert.doesNotMatch(text, / [:;?!%]/, `space before punctuation in ${path}`);
+    assert.doesNotMatch(text, /\d\s+h(?!\p{L})/u, `"24 h" instead of "24h" in ${path}`);
+  }
+  assert.ok(leaves.filter(([, text]) => text.includes("’")).length > 10, "Italian apostrophes are ’");
+  assert.equal(it.contractCarifyAlias, "di seguito «CARIFY»");
+  assert.equal(it.included[1].title, "Assistenza stradale 24h");
+});
+
+test("Italian file names and e-mail texts", () => {
+  const s = settingsWithTeam();
+  const offer = offerFixture(s);
+  offer.lang = "it";
+  assert.equal(M.fileName(offer, s), "Offerta Muster (Beispiel GmbH)");
+  const mail = M.emailText(offer, s);
+  assert.equal(mail.subject, "La Sua offerta CARIFY – Beispiel GmbH");
+  assert.equal(mail.body,
+    "Gentile signora Muster,\n\n" +
+    "La ringrazio per la piacevole conversazione. Come concordato, Le invio in allegato la Sua offerta per il veicolo desiderato.\n\n" +
+    "L’offerta è valida per 5 giorni. Per qualsiasi domanda resto a Sua disposizione.\n\n" +
+    "Cordiali saluti\nAlex Beispiel");
+  const follow = M.emailText(offer, s, "followup");
+  assert.equal(follow.subject, "La Sua offerta CARIFY del 24.10.2026 – Beispiel GmbH");
+  assert.match(follow.body, /^Gentile signora Muster,\n\nHa già avuto modo di dare un’occhiata all’offerta del 24\.10\.2026\?/);
+  assert.match(follow.body, /Cordiali saluti\nAlex Beispiel$/);
+
+  const contract = M.contractFromOffer(offer, [M.offerOptions(offer)[0].key], s, "2026-10-25");
+  assert.equal(contract.lang, "it");
+  assert.equal(M.fileName(contract, s), "CARIFY Contratto - Beispiel GmbH");
+  const cmail = M.emailText(contract, s);
+  assert.equal(cmail.subject, "Il Suo contratto d’abbonamento auto CARIFY – Beispiel GmbH");
+  assert.match(cmail.body, /^Gentile signora Muster,\n\nLa ringrazio per la fiducia\. In allegato Le invio il Suo contratto d’abbonamento auto/);
+  contract.contract.kind = "adjustment";
+  assert.equal(M.fileName(contract, s), "CARIFY Contratto - Beispiel GmbH - Modifica");
+  contract.contract.kind = "takeover";
+  assert.equal(M.fileName(contract, s), "CARIFY Modifica del contratto - Beispiel GmbH");
+  const empty = M.newDocument("offer", s, "2026-10-24");
+  empty.lang = "it";
+  assert.equal(M.fileName(empty, s), "Offerta 24.10.2026");
+  // French and English documents keep the file names used so far
+  for (const lang of ["fr", "en"]) {
+    offer.lang = lang;
+    assert.equal(M.fileName(offer, s), "Offerte Muster (Beispiel GmbH)", lang);
+  }
 });
 
 // ---------------------------------------------------------------------------

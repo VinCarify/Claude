@@ -12,7 +12,8 @@ globalThis.CarifyModel = (function () {
   // new = Auto-Abo Vertrag, adjustment = re-issued contract with changed terms,
   // takeover = "Vertragsanpassung": a company takes over existing subscriptions.
   const CONTRACT_KINDS = ["new", "adjustment", "takeover"];
-  const LANGS = ["de", "fr", "en"];
+  // Document languages, in the order of the language switch (Deutsch, Français, Italiano, English).
+  const LANGS = ["de", "fr", "it", "en"];
   const VAT_MODES = ["excl", "incl", "both"];
   const INSURANCE_DISPLAY = ["none", "column", "note"];
   // Abo-Typ per price row / contract vehicle: fixed term or flexible
@@ -75,7 +76,10 @@ globalThis.CarifyModel = (function () {
     }
     mergeInto(base, imported, "");
     base.schema = D.SCHEMA;
-    if (!LANGS.every((l) => isObj(base.texts[l]))) base.texts = D.settings().texts;
+    // A language the file does not have (e.g. Italian in a file with de/fr/en only) keeps the
+    // built-in texts; the texts of the other languages stay as imported.
+    const builtInTexts = D.settings().texts;
+    for (const l of LANGS) if (!isObj(base.texts[l])) base.texts[l] = builtInTexts[l];
     base.team = (Array.isArray(base.team) ? base.team : []).filter(isObj).map((m) => ({
       id: str(m.id) || uid("team"),
       name: str(m.name),
@@ -736,16 +740,24 @@ globalThis.CarifyModel = (function () {
   // Names, e-mail, validation
   // ---------------------------------------------------------------------------
 
+  // Words of the PDF file name. French and English documents keep the naming used so far;
+  // Italian documents get Italian names ("Offerta Nachname (Firma)", "CARIFY Contratto - Firma").
+  const FILE_WORDS = {
+    de: { offer: "Offerte", contract: "CARIFY Vertrag", adjustment: "Anpassung", takeover: "CARIFY Vertragsanpassung", other: "CARIFY Dokument" },
+    it: { offer: "Offerta", contract: "CARIFY Contratto", adjustment: "Modifica", takeover: "CARIFY Modifica del contratto", other: "CARIFY Documento" },
+  };
+
   // Same naming as before: "Offerte Nachname (Firma)", "CARIFY Vertrag - Firma".
   function fileName(doc, settings) {
+    const w = FILE_WORDS[doc.lang] || FILE_WORDS.de;
     const firma = doc.customer.company.trim();
     const nachname = doc.contact.lastName.trim();
     let name;
-    if (doc.type === "offer") name = ["Offerte", nachname, firma ? `(${firma})` : ""].filter(Boolean).join(" ");
-    else if (doc.contract.kind === "takeover") name = ["CARIFY Vertragsanpassung", firma].filter(Boolean).join(" - ");
-    else name = ["CARIFY Vertrag", firma, doc.contract.kind === "adjustment" ? "Anpassung" : ""].filter(Boolean).join(" - ");
+    if (doc.type === "offer") name = [w.offer, nachname, firma ? `(${firma})` : ""].filter(Boolean).join(" ");
+    else if (doc.contract.kind === "takeover") name = [w.takeover, firma].filter(Boolean).join(" - ");
+    else name = [w.contract, firma, doc.contract.kind === "adjustment" ? w.adjustment : ""].filter(Boolean).join(" - ");
     if (!firma && !nachname) name += ` ${F.date(doc.date)}`;
-    return F.fileSafe(name) || "CARIFY Dokument";
+    return F.fileSafe(name) || w.other;
   }
 
   // template: "send" (offer or contract) or "followup" (offers only)

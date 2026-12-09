@@ -594,6 +594,280 @@ async function mobileFlow(browser, url) {
   await context.close();
 }
 
+// Italian documents with the fake settings (own texts in German only): offer and contract in Italian,
+// no German template text on the pages, PDFs, e-mail text, and the Italian texts editable under
+// Einstellungen → Texte and kept by the export. Own context: it adds drafts.
+async function italianFlow(browser, url) {
+  const seen = { console: problems.console.length, csp: problems.csp.length };
+  const { context, page } = await newPage(browser, { viewport: { width: 1440, height: 1000 } });
+  await page.goto(url);
+  await page.waitForSelector("body[data-ready]");
+  await pickFile(page, page.locator("#banner-import"), SETTINGS_FIXTURE);
+  await page.waitForSelector("#setup-banner", { state: "hidden" });
+
+  // German template words (whole words, case-sensitive) and the fixture's own German texts, none of
+  // which may show up in an Italian document. Names, addresses, catalog and team data stay as entered.
+  const GERMAN = ["Offerte", "Monate", "Monat", "inkl.", "exkl.", "MwSt", "Versicherung", "Versicherungs-Upgrade", "Vertrag",
+    "Vertragsanpassung", "Anpassung", "Laufzeit", "Mindestlaufzeit", "Abobeginn", "Fahrzeug", "Fahrzeuge", "Preis", "Preise",
+    "gültig", "Tage", "Sehr geehrte", "Freundliche Grüsse", "Kilometer", "Mehrkilometer", "Rückgabe", "Abo-Nehmer", "Aborate",
+    "Unterschriften", "zwischen", "Anschrift", "Datum", "Ihre", "und", "für", "Testpreis-Garantie", "Testkunden-Claim", "TESTOPTION"];
+  const escape = (word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const germanIn = (text) => GERMAN.filter((word) => new RegExp(`(?<!\\p{L})${escape(word)}(?!\\p{L})`, "u").test(text));
+
+  // 1. New offer → Sprache «Italiano»
+  await page.click("#new-button");
+  await page.click("[data-new=offer]");
+  await settle(page);
+  await page.getByLabel("Firma", { exact: true }).fill("Esempio SA");
+  await page.getByRole("radio", { name: "Frau" }).first().check();
+  await page.getByLabel("Vorname", { exact: true }).fill("Giulia");
+  await page.getByLabel("Nachname", { exact: true }).fill("Rossi");
+  await page.getByLabel("Ansprechpartner/in").selectOption("t-kim");
+  const langs = await page.getByRole("radiogroup", { name: "Sprache" }).locator("label").allTextContents();
+  assert.deepEqual(langs, ["Deutsch", "Français", "Italiano", "English"], "language switch order");
+  await page.getByRole("radio", { name: "Italiano" }).check();
+  await page.getByLabel("Fahrzeugkatalog").selectOption("cat-1");
+  await page.locator("[data-key=catalog-add]").click();
+  await settle(page);
+
+  let text = await previewText(page);
+  for (const expected of [
+    "L’abbonamento auto per le aziende", // cover claim (the fake settings have no cover image)
+    "La Sua offerta · Esempio SA",
+    "all’offerta",
+    "Signora",
+    "Giulia Rossi",
+    "Gentile signora Rossi,",
+    "La ringraziamo per il Suo interesse nei confronti di CARIFY.",
+    "per il veicolo desiderato",
+    "Cordiali saluti",
+    "Perché un’auto aziendale in abbonamento?",
+    "Assistenza stradale 24h",
+    "Veicolo sostitutivo",
+    "Durata min.*",
+    "Prezzo IVA esclusa",
+    "690 CHF",
+    "Questa offerta indicativa è valida per 5 giorni",
+    "Tutti i prezzi IVA esclusa.",
+    "* Durata minima in mesi, poi disdicibile di mese in mese",
+    "** Chilometri al mese",
+  ]) {
+    assert.ok(text.includes(norm(expected)), `Italian offer contains «${expected}»`);
+  }
+  assert.deepEqual(germanIn(text), [], "no German text in the Italian offer");
+  assert.equal(await page.locator("#doc-root").getAttribute("lang"), "it-CH");
+  assert.equal(await page.locator(".why-chart .chart-item.is-hi .chart-label").textContent(), "Abbonamento auto", "subscription highlighted in the chart");
+  const offerPages = await pageCount(page);
+  assert.ok(offerPages >= 4, `Italian offer has its pages (${offerPages})`);
+  assert.equal(await page.locator("#doc-root .doc-page[data-overflow]").count(), 0, "no Italian page overflows");
+  assert.equal(await page.locator(".checklist.is-done").count(), 1, "Italian offer checklist complete");
+  assert.equal(await page.locator("#doc-filename").textContent(), "Offerta Rossi (Esempio SA).pdf");
+  const offerPdf = await savePdf(page, "offer-it");
+  assert.equal(offerPdf.pages, offerPages, `Italian offer PDF pages (${offerPdf.pages}) = preview pages (${offerPages})`);
+  await page.locator("#doc-root .doc-page--letter").scrollIntoViewIfNeeded();
+  await hideToast(page);
+  await shot(page, "11-italiano");
+
+  // 2. E-mail text in Italian
+  await page.click("#email-button");
+  assert.equal(await page.inputValue("#email-subject"), "La Sua offerta CARIFY – Esempio SA");
+  assert.match(await page.inputValue("#email-body"), /^Gentile signora Rossi,\n\nLa ringrazio per la piacevole conversazione\. Come concordato, Le invio in allegato la Sua offerta per il veicolo desiderato\./);
+  assert.match(await page.inputValue("#email-body"), /Cordiali saluti\nKim Muster$/);
+  await page.selectOption("#email-template", "followup");
+  assert.equal(await page.inputValue("#email-subject"), `La Sua offerta CARIFY del ${todayCh()} – Esempio SA`);
+  await page.locator("#email-dialog .dialog-head button").click();
+
+  // 3. Contract from the offer: keeps the language
+  await page.click("#contract-from-offer");
+  await page.locator("#contract-options label", { hasText: /12 Monate · 1.750 km\/Monat · CHF.760/ }).first().locator("input").check();
+  await page.click("#contract-create");
+  await settle(page);
+  assert.equal(await page.locator(".type-chip").textContent(), "Vertrag");
+  assert.ok(await page.getByRole("radio", { name: "Italiano" }).isChecked(), "contract in the language of the offer");
+  await page.getByLabel("Vertragsnummer").fill("0123456");
+  await page.getByLabel("Geplanter Abobeginn").fill("2027-01-01");
+  await page.getByLabel("Strasse, Nr.").fill("Via Esempio 5");
+  await page.getByLabel("PLZ").fill("6900");
+  await page.getByLabel("Ort", { exact: true }).fill("Lugano");
+  await page.getByLabel("Insurance-Package").fill("PLUS");
+  await settle(page);
+  text = await previewText(page);
+  for (const expected of [
+    "Contratto d’abbonamento auto",
+    "Contratto n. 0123456",
+    "di seguito «CARIFY»",
+    "Ditta / persona giuridica",
+    "Via Esempio 5 | 6900 Lugano | CH",
+    "di seguito «abbonato»",
+    "CARIFY mette a disposizione dell’abbonato i seguenti veicoli:",
+    "Inizio previsto dell’abbonamento",
+    "01.01.2027",
+    "Pacchetto km al mese",
+    "1’750",
+    "Canone mensile",
+    "Il canone ammonta a CHF 760 al mese (IVA esclusa).",
+    "I chilometri supplementari costano CHF 0.50 per km (IVA esclusa)",
+    "con un preavviso di 14 giorni",
+    "Firme",
+    "Luogo, data",
+    "Firma giuridicamente valida",
+  ]) {
+    assert.ok(text.includes(norm(expected)), `Italian contract contains «${expected}»`);
+  }
+  assert.deepEqual(germanIn(text), [], "no German text in the Italian contract");
+  const titleLines = await page.locator(".contract-title").evaluate((el) => Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)));
+  assert.equal(titleLines, 1, "Italian contract title on one line");
+  assert.equal(await pageCount(page), 1, "Italian contract fits on one page");
+  assert.equal(await page.locator(".checklist.is-done").count(), 1, "Italian contract checklist complete");
+  assert.equal(await page.locator("#doc-filename").textContent(), "CARIFY Contratto - Esempio SA.pdf");
+  const contractPdf = await savePdf(page, "contract-it");
+  assert.equal(contractPdf.pages, 1, "Italian contract PDF has one page");
+
+  // 4. Einstellungen → Texte → Italiano: shows and edits the Italian texts, German stays
+  await page.click("#settings-button");
+  await page.locator("#settings-tabs button", { hasText: "Texte" }).click();
+  const dialog = page.locator("#settings-dialog");
+  await dialog.getByRole("radio", { name: "Italiano" }).check();
+  const contractTexts = dialog.locator("details.section", { has: page.locator("summary > span", { hasText: /^Vertrag$/ }) });
+  await contractTexts.locator("summary").click();
+  const title = contractTexts.getByLabel("Titel", { exact: true });
+  assert.equal(await title.inputValue(), "Contratto d’abbonamento auto", "Texte tab shows the Italian text");
+  await title.fill("Contratto d’abbonamento auto (prova)");
+  await settle(page);
+  assert.ok((await previewText(page)).includes(norm("Contratto d’abbonamento auto (prova)")), "edited Italian text in the Italian contract");
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("carify.offerten.settings")).texts);
+  assert.equal(stored.it.contractTitle, "Contratto d’abbonamento auto (prova)");
+  assert.equal(stored.de.contractTitle, "Auto-Abo Vertrag", "German text unchanged");
+  assert.equal(stored.de.footerClaim, "Testkunden-Claim", "own German texts kept");
+
+  // 5. The export carries the Italian texts next to de/fr/en
+  await page.locator("#settings-tabs button", { hasText: "Daten & Import" }).click();
+  const download = page.waitForEvent("download");
+  await page.locator("[data-key=set-export-settings]").click();
+  const exported = JSON.parse(await readFile(await (await download).path(), "utf8"));
+  assert.deepEqual(Object.keys(exported.texts), ["de", "fr", "it", "en"]);
+  assert.equal(exported.texts.it.contractTitle, "Contratto d’abbonamento auto (prova)");
+  assert.equal(exported.texts.de.footerClaim, "Testkunden-Claim");
+  await page.locator("#settings-dialog .dialog-head button").click();
+
+  await collectCsp(page);
+  await context.close();
+  assert.deepEqual(problems.csp.slice(seen.csp), [], "Italian: no CSP violations");
+  assert.deepEqual(problems.console.slice(seen.console), [], "Italian: no console errors");
+}
+
+// Italian documents take the same pages and the same type size as German ones, although the texts
+// are longer. Drafts built with the app's own model (fake data) are opened like stored drafts:
+// - an offer with two vehicles and every section: the same pages (the fixture's option is German
+//   only, so the Italian offer has no options page);
+// - contracts that German fits at the first tighter level («is-compact»): three models with every
+//   extra, five models without. Italian needed «is-dense» (smaller type) there: the column
+//   «Canone mensile (IVA esclusa)» and the extra-km clause each took a third line;
+// - «Fine della durata minima» with a month-only start («gennaio 2027», never «fino al gennaio»).
+// Own context: it adds drafts.
+async function italianLayoutFlow(browser, url) {
+  const seen = { console: problems.console.length, csp: problems.csp.length };
+  const { context, page } = await newPage(browser, { viewport: { width: 1440, height: 1000 } });
+  await page.goto(url);
+  await page.waitForSelector("body[data-ready]");
+  await pickFile(page, page.locator("#banner-import"), SETTINGS_FIXTURE);
+  await page.waitForSelector("#setup-banner", { state: "hidden" });
+
+  await page.evaluate(() => {
+    const M = globalThis.CarifyModel;
+    const settings = M.mergeSettings(JSON.parse(localStorage.getItem("carify.offerten.settings")));
+    const docs = JSON.parse(localStorage.getItem("carify.offerten.docs") || "[]");
+    const draft = (type, id, lang) => {
+      const doc = M.newDocument(type, settings, "2026-12-09");
+      Object.assign(doc, { id: `layout-${id}-${lang}`, lang, ownerId: "t-kim" });
+      Object.assign(doc.customer, { company: "Esempio SA", street: "Via Esempio 5", zip: "6900", city: "Lugano" });
+      Object.assign(doc.contact, { salutation: "Frau", firstName: "Giulia", lastName: "Rossi" });
+      docs.push(doc);
+      return doc;
+    };
+    for (const lang of ["de", "it"]) {
+      const offer = draft("offer", "offer", lang);
+      Object.assign(offer.offer, { vatMode: "both", insuranceDisplay: "note", privateSurcharge: 50 });
+      offer.offer.sections = { cover: true, letter: true, why: true, prices: true, options: true };
+      offer.offer.vehicles = [[6, 12], [6, 12, 24]].map((terms, i) => {
+        const v = M.newVehicle(settings, [1000, 1750, 2500], terms);
+        Object.assign(v, { model: `MODELLO ${i + 1} Esempio`, year: "2026", fuel: "Benzina", gearbox: "Automatico", start: i ? "2027-01-01" : "" });
+        v.rows.forEach((row, j) => {
+          for (const km of v.kms) row.prices[km] = 700 + i * 300 + km / 25 - j * 40;
+          row.insurance = 45 - j * 5;
+          row.plan = j ? "Fix" : "Flex";
+        });
+        return v;
+      });
+      for (const [models, extras] of [[3, true], [5, false]]) {
+        const c = draft("contract", `contract-${models}`, lang).contract;
+        Object.assign(c, { kind: extras ? "adjustment" : "new", number: "0123456", km: 1750, months: 12, insurance: "PLUS", packageType: "Flex" });
+        if (extras) Object.assign(c, { insuranceSurcharge: 75, packageSurcharge: 29, downPayment: 5000, vehicleIds: "TI 1234, TI 5678", startMonthOnly: true, signatory: "Kim Muster" });
+        c.items = Array.from({ length: models }, (_, i) => Object.assign(M.newContractItem(settings), {
+          qty: 1 + (i % 3),
+          model: `MODELLO ${i + 1} Esempio Variante Lunga - Benzina & Automatico`,
+          rate: 700 + i * 37,
+          extraKmRate: 0.5 + (i % 3) / 10,
+          start: `2027-0${1 + i}-01`,
+          plan: i % 2 ? "Fix" : "Flex",
+        }));
+      }
+    }
+    localStorage.setItem("carify.offerten.docs", JSON.stringify(docs));
+  });
+
+  // Opens a stored draft like after a reload and reads its pages.
+  const open = async (id) => {
+    await page.evaluate((current) => localStorage.setItem("carify.offerten.current", JSON.stringify(current)), id);
+    await page.reload();
+    await page.waitForSelector("body[data-ready]");
+    await page.waitForFunction(() => document.fonts.status === "loaded" && document.querySelector("#doc-root .doc-page"));
+    await settle(page);
+    return page.evaluate(() => {
+      const pages = [...document.querySelectorAll("#doc-root .doc-page")];
+      return {
+        kinds: pages.map((p) => p.dataset.kind),
+        density: pages[0].className.match(/is-(compact|dense)/)?.[0] || "normal",
+        overflow: pages.filter((p) => p.dataset.overflow).length,
+        text: document.querySelector("#doc-root").innerText,
+      };
+    });
+  };
+  const result = {};
+  for (const id of ["offer", "contract-3", "contract-5"]) {
+    for (const lang of ["de", "it"]) {
+      result[`${id}-${lang}`] = await open(`layout-${id}-${lang}`);
+      assert.equal(result[`${id}-${lang}`].overflow, 0, `${id} (${lang}): no page overflows`);
+    }
+  }
+  const pages = (r) => r.kinds.filter((kind) => kind !== "options");
+  assert.deepEqual(result["offer-de"].kinds, ["cover", "letter", "why", "prices", "options"]);
+  assert.deepEqual(pages(result["offer-it"]), pages(result["offer-de"]), "Italian offer: the same pages as German");
+  for (const id of ["contract-3", "contract-5"]) {
+    const [de, it] = [result[`${id}-de`], result[`${id}-it`]];
+    assert.deepEqual(de.kinds, ["contract"], `${id}: German contract on one page`);
+    assert.deepEqual(it.kinds, de.kinds, `${id}: Italian contract on one page`);
+    assert.equal(it.density, de.density, `${id}: Italian contract in the type size of German`);
+  }
+  const text = norm(result["contract-3-it"].text);
+  for (const expected of ["Contratto n. 0123456 – modifica", "Fine della durata minima", "gennaio 2027", "marzo 2027", "Canone (IVA esclusa)", "un anticipo di CHF 5'000", "per km alla riconsegna (IVA esclusa) secondo la tabella."]) {
+    assert.ok(text.includes(expected), `Italian adjustment contains «${expected}»`);
+  }
+  assert.doesNotMatch(text, /fino al (gennaio|febbraio|marzo)/, "no «fino al» in front of a month");
+
+  // the Italian contract with three models, as a PDF and a screenshot
+  await open("layout-contract-3-it");
+  const pdf = await savePdf(page, "contract-it-models");
+  assert.equal(pdf.pages, 1, "Italian contract with three models: PDF on one page");
+  await hideToast(page);
+  await shot(page, "12-italiano-contratto-modelli");
+
+  await collectCsp(page);
+  await context.close();
+  assert.deepEqual(problems.csp.slice(seen.csp), [], "Italian layout: no CSP violations");
+  assert.deepEqual(problems.console.slice(seen.console), [], "Italian layout: no console errors");
+}
+
 // Preisschätzung on the desktop: listing in → dealer compensation and customer price out → offer.
 // Own context: the transfers add a draft, which would break desktopFlow's draft counts.
 async function estimateFlow(browser, url) {
@@ -1937,6 +2211,8 @@ const browser = await launch(chromium);
 try {
   await desktopFlow(browser, server.url);
   await mobileFlow(browser, server.url);
+  await italianFlow(browser, server.url);
+  await italianLayoutFlow(browser, server.url);
   await estimateFlow(browser, server.url);
   await estimateMobileFlow(browser, server.url);
   await estimateFixesFlow(browser, server.url);

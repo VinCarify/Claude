@@ -29,6 +29,7 @@
   const LANG_OPTIONS = [
     ["de", "Deutsch"],
     ["fr", "Français"],
+    ["it", "Italiano"],
     ["en", "English"],
   ];
   const FUELS = ["Benzin", "Diesel", "Elektro", "Hybrid", "Plug-in-Hybrid", "Mild-Hybrid-Benzin"];

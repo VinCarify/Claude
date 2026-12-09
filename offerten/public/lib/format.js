@@ -1,4 +1,4 @@
-// CARIFY Offerten & Verträge – formatting helpers (de-CH / fr-CH).
+// CARIFY Offerten & Verträge – formatting helpers (de-CH, fr-CH, it-CH, en-CH).
 // Classic script (no modules, so index.html also works when opened from file://).
 // The Node tests evaluate it in a vm context, see test/load.mjs.
 
@@ -8,7 +8,7 @@ globalThis.CarifyFormat = (function () {
   // Non-breaking space: amounts never wrap away from their unit.
   const NBSP = "\u00a0";
 
-  const LOCALES = { de: "de-CH", fr: "fr-CH", en: "en-CH" };
+  const LOCALES = { de: "de-CH", fr: "fr-CH", it: "it-CH", en: "en-CH" };
   const locale = (lang) => LOCALES[lang] || LOCALES.de;
 
   const isNum = (v) => typeof v === "number" && Number.isFinite(v);
@@ -32,7 +32,8 @@ globalThis.CarifyFormat = (function () {
 
   // Group and decimal marks per language, fixed here: browsers ship different ICU data
   // (older de-CH "1’230", newer "1'230"; fr-CH sometimes "1 230", sometimes "1'230").
-  const MARKS = { de: ["’", "."], fr: [NBSP, ","], en: ["’", "."] };
+  // it-CH writes amounts like de-CH: "1’230.50".
+  const MARKS = { de: ["’", "."], fr: [NBSP, ","], it: ["’", "."], en: ["’", "."] };
 
   function grouped(n, lang, minDigits, maxDigits) {
     const [group, dec] = MARKS[lang] || MARKS.de;
@@ -92,7 +93,7 @@ globalThis.CarifyFormat = (function () {
     return `${dd}.${mm}.${d.getFullYear()}`;
   }
 
-  // "September 2026" / "septembre 2026" (planned subscription start is a month, not a day)
+  // "September 2026" / "septembre 2026" / "settembre 2026" (planned subscription start is a month, not a day)
   function monthYear(iso, lang) {
     const d = parseIsoDate(iso);
     if (!d) return "";

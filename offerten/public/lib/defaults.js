@@ -341,6 +341,168 @@ globalThis.CarifyDefaults = (function () {
       "Meilleures salutations\n{{ansprechpartner}}",
   };
 
+  // Italian: Swiss business Italian (servizio, ditta, registro di commercio, CG, disdicibile), courtesy
+  // form ("Lei", capitalised: La, Le, Sua). Same keys, placeholders, markup and list lengths as
+  // TEXTS_DE (checked by test/model.test.mjs). Contract wording kept as short as the German one, so
+  // Italian contracts get the same type size (test/e2e.mjs, italianLayoutFlow).
+  const TEXTS_IT = {
+    coverIntro:
+      "Con l’abbonamento auto le aziende utilizzano i veicoli in modo flessibile – senza immobilizzare capitale, senza oneri amministrativi e con un canone mensile fisso.\n\n" +
+      "Assicurazione, manutenzione, pneumatici, imposte e immatricolazione sono inclusi. Basta mettersi al volante: al resto pensiamo noi.\n\n" +
+      "Così la mobilità resta semplice, pianificabile e adattabile in ogni momento.",
+    coverButton: "all’offerta",
+    coverClaim: "L’abbonamento auto per le aziende",
+    letterTitle: "La Sua offerta",
+    letterBody:
+      "{{briefanrede}}\n\n" +
+      "La ringraziamo per il Suo interesse nei confronti di CARIFY.\n\n" +
+      "Con piacere Le sottoponiamo la nostra offerta {{zum_fahrzeug}}. L’offerta contiene inoltre le seguenti informazioni:\n\n" +
+      "{{inhalt}}\n\n" +
+      "Restiamo in attesa di un Suo riscontro e saremo lieti di avviare una proficua collaborazione.\n\n" +
+      "Cordiali saluti",
+    letterContactLabel: "Contatto:",
+    salutationMr: "Gentile signor {{nachname}},",
+    salutationMrs: "Gentile signora {{nachname}},",
+    salutationNone: "Gentili signore e signori,",
+    salutationWordMr: "Signor",
+    salutationWordMrs: "Signora",
+    vehicleSingular: "per il veicolo desiderato",
+    vehiclePlural: "per i veicoli desiderati",
+    whyTitle: "Perché un’auto aziendale in abbonamento?",
+    whyLead:
+      "L’abbonamento auto colma il divario tra il noleggio a breve termine e il leasing o l’acquisto a lungo termine – con il giusto equilibrio tra costi, flessibilità e durata.",
+    whyChart: {
+      yAxis: "Costi (CHF)",
+      xAxis: "Vincolo (durata)",
+      items: [
+        { label: "Taxi / Uber", range: "minuti – ore" },
+        { label: "Car sharing", range: "ore – giorni" },
+        { label: "Noleggio", range: "giorni – settimane" },
+        { label: "Abbonamento auto", range: "3 mesi – 4 anni" },
+        { label: "Leasing", range: "3 – 5 anni" },
+        { label: "Acquisto", range: "5 – 10 anni" },
+      ],
+    },
+    included: [
+      { title: "Assicurazione", text: "Inclusa, su richiesta con franchigia ridotta." },
+      { title: "Assistenza stradale 24h", text: "Aiuto a qualsiasi ora, anche all’estero." },
+      { title: "Veicolo sostitutivo", text: "In caso di guasto, un altro veicolo è pronto in tempi brevi." },
+      { title: "Servizio e manutenzione", text: "Servizio, parti soggette a usura e pneumatici sono inclusi." },
+      { title: "Imposte e immatricolazione", text: "Ci occupiamo noi di immatricolazione e imposte di circolazione." },
+    ],
+    usps: [
+      { title: "Subito operativi", text: "Veicoli disponibili con breve preavviso e, se necessario, sostituiti rapidamente." },
+      { title: "Piena trasparenza dei costi", text: "Un canone mensile fisso tutto compreso, nessun capitale immobilizzato, nessun costo nascosto." },
+      { title: "Massima flessibilità", text: "Utilizzare i veicoli solo finché servono davvero." },
+      { title: "Minimo sforzo", text: "Un unico interlocutore per tutto, nessuna gestione operativa della flotta." },
+    ],
+    optionsTitle: "Opzioni per i clienti aziendali",
+    optionsIntro: "",
+    options: [],
+    pricesTitle: "Offerta",
+    colVehicle: "Veicolo",
+    colTerm: "Durata min.*",
+    colKm: "KM**",
+    colPriceExcl: "Prezzo IVA esclusa",
+    colPriceIncl: "Prezzo IVA inclusa",
+    colPrice: "Prezzo",
+    colInsurance: "Upgrade assicurativo",
+    colPlan: "Fix / Flex",
+    colStart: "Inizio",
+    insuranceUpgradeNote: "Upgrade assicurativo + {{betrag}} CHF",
+    insuranceUpgradeTerm: "Upgrade assicurativo + {{betrag}} CHF ({{monate}} mesi)",
+    privateSurchargeNote: "In caso di prenotazione privata si aggiunge un supplemento di {{betrag}} al mese.",
+    validityNote:
+      "Questa offerta {{indikativ}}è valida per {{gueltig_tage}} giorni (fino al {{gueltig_bis}}). {{mwst_hinweis}}\n" +
+      "I veicoli non vengono riservati automaticamente. Dopo la scadenza i prezzi possono variare.",
+    indicativeWord: "indicativa ",
+    vatExcl: "Tutti i prezzi IVA esclusa.",
+    vatIncl: "Tutti i prezzi IVA inclusa.",
+    vatBoth: "Prezzi IVA esclusa e IVA {{mwst_satz}} inclusa.",
+    footnoteTerm: "* Durata minima in mesi, poi disdicibile di mese in mese",
+    footnoteKm: "** Chilometri al mese",
+    bestPriceTitle: "",
+    bestPriceText: "",
+    footerClaim: "",
+    contractTitle: "Contratto d’abbonamento auto",
+    contractNumberLabel: "Contratto n.",
+    contractAdjustmentSuffix: " – modifica",
+    contractTakeoverSubtitle: "Modifica del contratto",
+    contractVehiclesIntroAdjustment: "La modifica riguarda i seguenti veicoli:",
+    contractVehiclesIntroTakeover: "L’abbonato subentra nei seguenti abbonamenti esistenti:",
+    contractFieldStartAdjustment: "Fine della durata minima",
+    contractFieldStartTakeover: "Data della modifica",
+    contractFieldVehicleId: "ID veicolo",
+    contractEach: "",
+    contractDownPaymentText: "Il canone tiene conto di un anticipo di **{{betrag}}** ({{mwst}}) e vale per tutta la durata minima.",
+    contractBetween: "tra",
+    contractCarifyAlias: "di seguito «CARIFY»",
+    contractCustomerLabel: "Ditta / persona giuridica\nIndirizzo",
+    contractCustomerAlias: "di seguito «abbonato»",
+    contractCustomerNote: "",
+    contractVehiclesIntro: "CARIFY mette a disposizione dell’abbonato i seguenti veicoli:",
+    contractFieldModel: "Modello del veicolo",
+    contractFieldStart: "Inizio previsto dell’abbonamento",
+    contractFieldKm: "Pacchetto km al mese",
+    contractFieldTerm: "Durata minima in mesi",
+    contractFieldInsurance: "Pacchetto assicurativo",
+    contractFieldPackage: "Tipo di pacchetto",
+    contractFieldPlan: "Fix / Flex",
+    contractColQty: "Quantità",
+    contractColRate: "Canone",
+    contractColExtraKm: "Km suppl. (CHF/km)",
+    contractReplacement:
+      "Qualora, per qualsiasi motivo, i veicoli non fossero disponibili, CARIFY propone una soluzione sostitutiva adeguata.",
+    contractRateTitle: "Canone mensile",
+    contractRateText:
+      "Il veicolo e i servizi sono compresi in un canone mensile per veicolo. {{aborate_satz}}{{aufpreis_satz}}\n" +
+      "CARIFY fattura il canone ogni mese; è pagabile il primo giorno di ogni mese di abbonamento.\n" +
+      "{{mehrkm_satz}} Trascorsa la durata minima, l’abbonamento è disdicibile con un preavviso di {{kuendigungsfrist}} per la fine di un mese di abbonamento.\n" +
+      "Si applicano inoltre le condizioni generali (CG) di CARIFY.",
+    contractRateOne: "Il canone ammonta a **{{betrag}} al mese** ({{mwst}}).",
+    contractRateEach: "Per ogni veicolo il canone ammonta a **{{betrag}} al mese** ({{mwst}}).",
+    contractRateGroups: "Il canone per veicolo ({{mwst}}) ammonta a {{liste}}.",
+    contractRateFor: "**{{betrag}}** per {{modell}}",
+    contractSurchargeText: "Si aggiungono, per veicolo e al mese ({{mwst}}), {{liste}}.",
+    contractSurchargeInsurance: "**{{betrag}}** per l’upgrade assicurativo",
+    contractSurchargePackage: "**{{betrag}}** per il pacchetto {{paket}}",
+    contractExtraKmOne: "I chilometri supplementari costano **{{betrag}} per km** ({{mwst}}) e sono fatturati alla riconsegna.",
+    contractExtraKmGroups: "I chilometri supplementari sono fatturati per km alla riconsegna ({{mwst}}): {{liste}}.",
+    contractRateTable: "Gli importi per veicolo ({{mwst}}) sono indicati nella tabella qui sopra.",
+    contractExtraKmTable: "I chilometri supplementari sono fatturati per km alla riconsegna ({{mwst}}) secondo la tabella.",
+    contractVatExcl: "IVA esclusa",
+    contractVatIncl: "IVA inclusa",
+    listAnd: " e ",
+    contractNoticeDays: "{{tage}} giorni",
+    contractSignaturesTitle: "Firme",
+    contractSignCarify: "CARIFY",
+    contractSignCarifyRole: "Rappresentante dell’azienda",
+    contractSignCustomer: "Abbonato",
+    contractSignPlaceDate: "Luogo, data",
+    contractSignName: "Cognome, nome",
+    contractSignSignature: "Firma giuridicamente valida",
+    contractSignSignatureNote: "(con diritto di firma secondo il registro di commercio)",
+    contractFootnote: "Per la verifica della solvibilità CARIFY può richiedere ulteriori documenti.",
+    emailSubjectOffer: "La Sua offerta CARIFY",
+    emailSubjectFollowUp: "La Sua offerta CARIFY del {{datum}}",
+    emailFollowUp:
+      "{{briefanrede}}\n\n" +
+      "Ha già avuto modo di dare un’occhiata all’offerta del {{datum}}? Per qualsiasi domanda, ad esempio sull’assicurazione o sul pacchetto chilometrico, resto a Sua disposizione.\n\n" +
+      "I veicoli non sono riservati. Mi faccia sapere quale preferisce e Le preparo il contratto.\n\n" +
+      "Cordiali saluti\n{{ansprechpartner}}",
+    emailSubjectContract: "Il Suo contratto d’abbonamento auto CARIFY",
+    emailOffer:
+      "{{briefanrede}}\n\n" +
+      "La ringrazio per la piacevole conversazione. Come concordato, Le invio in allegato la Sua offerta {{zum_fahrzeug}}.\n\n" +
+      "L’offerta è valida per {{gueltig_tage}} giorni. Per qualsiasi domanda resto a Sua disposizione.\n\n" +
+      "Cordiali saluti\n{{ansprechpartner}}",
+    emailContract:
+      "{{briefanrede}}\n\n" +
+      "La ringrazio per la fiducia. In allegato Le invio il Suo contratto d’abbonamento auto, che La prego di restituirci firmato.\n\n" +
+      "Per qualsiasi domanda resto a Sua disposizione.\n\n" +
+      "Cordiali saluti\n{{ansprechpartner}}",
+  };
+
   const TEXTS_EN = {
     coverIntro:
       "With a car subscription, companies use vehicles flexibly – no capital tied up, no administrative effort and one fixed monthly rate.\n\n" +
@@ -543,7 +705,7 @@ globalThis.CarifyDefaults = (function () {
       // loads before this file; read here on every call, so each settings object gets its own copy.
       pricing: globalThis.CarifyPricing.defaultParams(),
       // fresh copies: settings get edited in place and must never change the built-in defaults
-      texts: JSON.parse(JSON.stringify({ de: TEXTS_DE, fr: TEXTS_FR, en: TEXTS_EN })),
+      texts: JSON.parse(JSON.stringify({ de: TEXTS_DE, fr: TEXTS_FR, it: TEXTS_IT, en: TEXTS_EN })),
     };
   }
 

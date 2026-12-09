@@ -10,7 +10,7 @@ Aufbau wie die bisherigen Dokumente:
 | **Offerte** | Deckblatt, Begleitbrief, «Warum ein Firmenwagen im Abo?», Preistabelle (Fahrzeug × Mindestlaufzeit × KM-Paket), optional Seite «Zusatzoptionen» |
 | **Vertrag** | Auto-Abo Vertrag (1 Seite): Parteien, Fahrzeuge, Konditionen, Aborate, Unterschriften. Arten: *Neu*, *Anpassung* (neu ausgestellter Vertrag), *Übernahme* («Vertragsanpassung») |
 
-Sprachen: Deutsch, Français, English.
+Sprachen: Deutsch, Français, Italiano, English.
 
 ## Bedienung
 
@@ -20,7 +20,8 @@ Sprachen: Deutsch, Français, English.
 2. **Neu → Offerte**: Kunde, Fahrzeuge (aus dem Katalog oder neu), Preise erfassen. Preise lassen sich aus
    Excel/Google Sheets in die Preistabelle einfügen. Die Checkliste oben zeigt, was noch fehlt.
 3. **PDF erstellen** → im Druckdialog «Als PDF speichern». Der Dateiname ist schon gesetzt
-   (`Offerte Nachname (Firma).pdf`, `CARIFY Vertrag - Firma.pdf`).
+   (`Offerte Nachname (Firma).pdf`, `CARIFY Vertrag - Firma.pdf`; italienische Dokumente:
+   `Offerta Nachname (Firma).pdf`, `CARIFY Contratto - Firma.pdf`).
 4. **Vertrag erstellen** (bei der Offerte): gewählte Variante anklicken – Kunde, Fahrzeug, KM-Package,
    Laufzeit und Aborate werden übernommen. Vertragsnummer und Abobeginn ergänzen.
 5. **E-Mail-Text**: Vorlage «Offerte senden», «Nachfassen» oder «Vertrag senden» kopieren oder im Mailprogramm öffnen.
@@ -36,6 +37,11 @@ Gut zu wissen:
 - **Preise inkl. MwSt** = exkl. × 1.081, auf ganze Franken aufgerundet (keine Kommazahlen). Im Vertrag rechnet Umschalten exkl. ↔ inkl. alle Beträge um; Mehrkilometer (CHF/km) bleiben auf den Rappen genau.
 - **Versicherungs-Upgrade «beim Fahrzeug»** steht unter dem Modell (bei unterschiedlichen Beträgen je Laufzeit).
 - **Vertrag mit mehreren Modellen**: kompakte Tabelle; passt er nicht auf eine Seite, setzt die App Schrift und Abstände automatisch enger.
+- **Sprache** pro Dokument (Deutsch, Français, Italiano, English); ein Vertrag aus der Offerte übernimmt sie. Die Texte
+  pro Sprache stehen unter Einstellungen → Texte. Hat die Einstellungs-Datei für eine Sprache keine Texte (ältere Dateien
+  haben kein `texts.it`), gelten dafür die neutralen Standardtexte der App – die Texte der anderen Sprachen bleiben, wie
+  sie sind. Eigene italienische Texte: unter Einstellungen → Texte → «Italiano» anpassen und die Einstellungen wieder
+  exportieren. Bilder aus dem Design-Paket gelten für alle Sprachen (Text im Bild wird nicht übersetzt).
 
 ## Preisschätzung
 
@@ -161,7 +167,7 @@ JSON mit `"schema": "carify-offerten/1"`. Fehlende Felder werden mit Standardwer
 | `branding` | `logo`, `coverImage`, `coverLayout` (`bottom` oder `page`), `chartImage`, `whyImage` (Data-URLs), `references[]`, `referenceLogos[]`, `badges[]` (optional mit `image`) |
 | `catalog[]` | Fahrzeuge mit Preismatrix (`kms`, `rows[{months, prices, insurance}]`) |
 | `pricing` | Kalkulation der Preisschätzung wie in der Kalkulations-Datei (`schema` darf fehlen), dazu `example` (Beispielwerte ja/nein) und `importedAt`. Fehlt sie, hat sie nur Beispielwerte oder ist sie unvollständig bzw. ungültig (streng geprüft wie die Kalkulations-Datei), bleibt beim Import die Kalkulation im Browser |
-| `texts.de/fr/en` | Alle Texte. Platzhalter `{{…}}`, `**fett**`, Leerzeile = Absatz, `• ` = Aufzählung |
+| `texts.de/fr/it/en` | Alle Texte. Platzhalter `{{…}}`, `**fett**`, Leerzeile = Absatz, `• ` = Aufzählung. Fehlt eine Sprache, gelten dafür die Standardtexte |
 
 Alles lässt sich auch in der App unter **Einstellungen** bearbeiten und wieder exportieren.
 
@@ -173,7 +179,7 @@ Original-Grafiken (Deckblatt-Collage, Grafik «Kosten vs. Bindung», Fahrzeuggra
 
 | Datei | Aufgabe |
 | --- | --- |
-| `public/lib/format.js` | CHF-, Zahlen- und Datumsformat (de-CH, fr-CH) |
+| `public/lib/format.js` | CHF-, Zahlen- und Datumsformat (de-CH, fr-CH, it-CH, en-CH) |
 | `public/lib/pricing.js` | Preisschätzung: Händlervergütung, Versicherung und Kundenpreis pro Laufzeit, Beispielwerte, Prüfung der Kalkulations-Datei |
 | `public/lib/defaults.js` | Neutrale Standard-Einstellungen und Texte |
 | `public/lib/model.js` | Datenmodell, abgeleitete Werte, Validierung, Dateiname, E-Mail-Text, Import von Einstellungen, Design und Kalkulation |

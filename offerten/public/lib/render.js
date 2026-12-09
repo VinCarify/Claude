@@ -375,7 +375,8 @@ globalThis.CarifyRender = (function () {
     const W = 430, H = 300, x0 = 34, y0 = 262, x1 = 424, y1 = 14;
     const n = Math.max(items.length, 1);
     const pts = items.map((it, i) => ({ it, x: x0 + 42 + (i * (x1 - x0 - 84)) / Math.max(n - 1, 1), y: y1 + 26 + (i * (y0 - y1 - 96)) / Math.max(n - 1, 1) }));
-    const hi = items.findIndex((it) => /abo|subscription/i.test(it.label));
+    // The subscription is highlighted: "Auto-Abo", "Abonnement auto", "Abbonamento auto", "Car subscription".
+    const hi = items.findIndex((it) => /abo|abbonament|subscription/i.test(it.label));
     return s("svg", { class: "why-chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${t.whyChart?.yAxis || ""} / ${t.whyChart?.xAxis || ""}` },
       hi >= 0 ? s("rect", { x: pts[hi].x - 44, y: pts[hi].y - 22, width: 88, height: y0 - pts[hi].y + 22, rx: 14, class: "chart-hi" }) : null,
       s("path", { d: `M${x0} ${y1}V${y0}H${x1}`, class: "chart-axis" }),
@@ -608,10 +609,13 @@ globalThis.CarifyRender = (function () {
 
   // ---------------------------------------------------------------------------
 
+  // lang attribute of the document (hyphenation, screen readers)
+  const DOC_LANG = { de: "de-CH", fr: "fr-CH", it: "it-CH", en: "en" };
+
   // Returns { view, overflowPages } – overflowPages lists 1-based pages whose content is cut off.
   function render(root, doc, settings) {
     root.replaceChildren();
-    root.lang = doc.lang === "fr" ? "fr-CH" : doc.lang === "en" ? "en" : "de-CH";
+    root.lang = DOC_LANG[doc.lang] || DOC_LANG.de;
     const view = doc.type === "offer" ? renderOffer(root, doc, settings) : renderContract(root, doc, settings);
     return { view, overflowPages: markOverflow(root) };
   }
