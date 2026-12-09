@@ -67,13 +67,16 @@ Link kommt dazu. Erstzulassung geht auch kurz: `06.24` = 06.2024 (zweistellige J
 **Warum holt die App das Inserat nicht selbst?** AutoScout24 und Autolina sperren automatische Abrufe von Servern, und
 die App ruft absichtlich keine fremden Seiten ab (kein Server, CSP `connect-src 'self'`). Darum werden die Daten im
 eigenen Browser gelesen: Der Lesezeichen-Knopf nimmt auf der Seite, auf der du klickst, die Fahrzeugangaben und den
-sichtbaren Text – Zeilen mit Telefonnummer oder E-Mail lässt er weg – und öffnet die App mit diesen Daten im URL-Hash
-(`#preis=…`). Ist die Seite nicht von AutoScout24 oder Autolina, fragt er zuerst nach. Der Hash geht nie an einen
-Server: Die App nimmt ihn beim Start sofort aus der Adresszeile, prüft jeden Wert und speichert nur die erkannten
-Fahrzeugwerte, nie den Text. Den Verlauf des Browsers kann sie nicht leeren – dort bleibt die geöffnete Adresse wie jede
-besuchte Seite (bei Bedarf den Eintrag im Verlauf löschen). Darum den Knopf nur auf Inseraten anklicken. Bringt er weder
-Preis noch Bezeichnung mit, bleibt die Schätzung, wie sie ist, und die App meldet «Inserat-Daten konnten nicht gelesen
-werden.».
+sichtbaren Text – Zeilen mit Telefonnummer, E-Mail, Strassenadresse oder Verkäufer- und Kontonamen lässt er weg, ebenso
+einen Seitentitel mit Kontaktdaten – und öffnet die App mit diesen Daten im URL-Hash (`#preis=…`). Ist die Seite nicht
+von AutoScout24 oder Autolina, fragt er zuerst nach und lässt Tracking- und Sitzungs-Parameter aus dem Link weg. Der
+Hash geht nie an einen Server: Die App nimmt ihn beim Start sofort aus der Adresszeile, prüft jeden Wert und speichert
+nur die erkannten Fahrzeugwerte, nie den Text. Den Verlauf des Browsers kann sie nicht leeren – dort bleibt die
+geöffnete Adresse wie jede besuchte Seite (bei Bedarf den Eintrag im Verlauf löschen). Darum den Knopf nur auf
+Inseraten anklicken. Bringt er weder Preis noch Bezeichnung mit, bleibt die Schätzung, wie sie ist, und die App meldet
+«Inserat-Daten konnten nicht gelesen werden.». Bringt er nur eine Bezeichnung (den Seitentitel oder den Namen im Link),
+aber weder Preis noch Erstzulassung, km oder PS – etwa auf einer Seite, die kein Inserat ist –, bleibt sie ebenso, und
+die App fragt «Keine Fahrzeugdaten gefunden – ist das ein Inserat?».
 
 **So wird gerechnet** (pro Monat und Laufzeit, Details in `public/lib/pricing.js`):
 
@@ -96,18 +99,23 @@ Die echten Werte (Mindestmargen, Kostensätze, Versicherung, Restwert-Kurve) ste
 
 - **Import**: **Einstellungen → Preisschätzung → «Kalkulation importieren»** oder direkt in der Preisschätzung beim
   Hinweis «Beispielwerte» auf **Werte importieren**. Ersetzt nur die Kalkulation; Team, Texte und Katalog bleiben.
-  Umgekehrt behält ein Import der Einstellungen die Kalkulation – ausser die Datei bringt eine eigene, geprüfte mit.
+  Umgekehrt behält ein Import der Einstellungen die Kalkulation – ausser die Datei bringt eine eigene mit, die nicht als
+  Beispielwerte markiert ist. Diese prüft die App genauso streng wie die Kalkulations-Datei; ist sie unvollständig oder
+  ungültig, bleibt die bisherige, und die Meldung sagt warum.
 - Die Datei wird streng geprüft: Unbekannte oder fehlende Felder und Werte ausserhalb des erlaubten Bereichs meldet die
-  App mit Namen (die Meldung bleibt im Tab stehen) und übernimmt dann gar nichts. Nichts wird still korrigiert.
+  App mit Namen und übernimmt dann gar nichts. Nichts wird still korrigiert. Die Meldung bleibt unter Einstellungen →
+  Preisschätzung stehen (und beim Hinweis «Beispielwerte»), bis eine Kalkulation übernommen ist.
 - **«Kalkulation exportieren»** schreibt sie wieder als Datei (`carify-preisschaetzung-JJJJ-MM-TT.json`). Einzelne Werte
-  lassen sich unter Einstellungen → Preisschätzung anpassen; der Export der Einstellungen enthält die Kalkulation auch.
+  lassen sich unter Einstellungen → Preisschätzung anpassen – eine Eingabe, die keine gültige Zahl ist (z. B. «5 %»),
+  wird nicht gespeichert, der Wert von vorher bleibt. Der Export der Einstellungen enthält die Kalkulation auch.
 - Aufbau wie `DEFAULT_PARAMS` in `public/lib/pricing.js` (kommentiert). Ein vollständiges Beispiel mit erfundenen
   Zahlen: `test/fixtures/pricing.fake.json`.
 
 **Beispielwerte**: Ohne Import rechnet die App mit öffentlichen Beispielwerten – keine CARIFY-Zahlen. Dann zeigt die
 Preisschätzung den Hinweis «Beispielwerte – keine echten CARIFY-Zahlen», die Tabelle ist als BEISPIEL markiert, und
 «In Offerte übernehmen» sowie «Händler-Vorschlag kopieren» sind gesperrt, bis die Kalkulation importiert ist (oder die
-Werte unter Einstellungen als geprüft markiert sind).
+Werte unter Einstellungen als geprüft markiert sind). Ist bei einer importierten Kalkulation «Werte sind geprüft»
+abgewählt, steht in der Tabelle UNGEPRÜFT statt BEISPIEL, und beides bleibt gesperrt, bis das Häkchen wieder gesetzt ist.
 
 ## Lokal
 
@@ -152,7 +160,7 @@ JSON mit `"schema": "carify-offerten/1"`. Fehlende Felder werden mit Standardwer
 | `defaults` | KM-Pakete, Laufzeiten, MwSt-Satz, Gültigkeit, Mehrkilometer, Kündigungsfrist, Insurance-Packages, Package Types |
 | `branding` | `logo`, `coverImage`, `coverLayout` (`bottom` oder `page`), `chartImage`, `whyImage` (Data-URLs), `references[]`, `referenceLogos[]`, `badges[]` (optional mit `image`) |
 | `catalog[]` | Fahrzeuge mit Preismatrix (`kms`, `rows[{months, prices, insurance}]`) |
-| `pricing` | Kalkulation der Preisschätzung wie in der Kalkulations-Datei, dazu `example` (Beispielwerte ja/nein) und `importedAt`. Fehlt sie (oder hat sie nur Beispielwerte), bleibt beim Import die Kalkulation im Browser |
+| `pricing` | Kalkulation der Preisschätzung wie in der Kalkulations-Datei (`schema` darf fehlen), dazu `example` (Beispielwerte ja/nein) und `importedAt`. Fehlt sie, hat sie nur Beispielwerte oder ist sie unvollständig bzw. ungültig (streng geprüft wie die Kalkulations-Datei), bleibt beim Import die Kalkulation im Browser |
 | `texts.de/fr/en` | Alle Texte. Platzhalter `{{…}}`, `**fett**`, Leerzeile = Absatz, `• ` = Aufzählung |
 
 Alles lässt sich auch in der App unter **Einstellungen** bearbeiten und wieder exportieren.

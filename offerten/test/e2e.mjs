@@ -258,6 +258,12 @@ function todayCh() {
   return `${String(d.getDate()).padStart(2, "0")}.${String(d.getMonth() + 1).padStart(2, "0")}.${d.getFullYear()}`;
 }
 
+// Today as the app stores it ("2026-12-09").
+function todayIso() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 // Clicks a button that opens the (hidden) file input and hands it the file.
 async function pickFile(page, trigger, file) {
   const chooser = page.waitForEvent("filechooser");
@@ -1058,8 +1064,33 @@ async function estimateFixesFlow(browser, url) {
 
   await page.locator("#estimate-button").click();
   assert.ok(norm(await view.locator(".est-banner p").textContent()).includes("(carify-preisschaetzung…json, intern abgelegt)"), "banner names the export files");
+  // NEW-final-3: an import through the banner that fails leaves its reason in the banner (role=alert)
+  // – once the toast is gone and while the result is rendered again – and in the settings tab, until
+  // the next good import. The focus stays on «Werte importieren».
+  const badCalc = JSON.parse(await readFile(PRICING_FIXTURE, "utf8"));
+  badCalc.interestPct = 80;
+  badCalc.depreciation.base = 1;
+  const importError = "Ungültiger Wert: depreciation.base (erlaubt \u22123 bis 0); Ungültiger Wert: interestPct (erlaubt 0–60)";
+  await pickFile(page, view.getByRole("button", { name: "Werte importieren" }), jsonFile(badCalc));
+  await expectToast(page, importError);
+  const bannerError = view.locator(".est-banner [role=alert]");
+  assert.equal(await bannerError.textContent(), importError, "the reason stays in the banner");
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset.key), "est-import", "focus still on «Werte importieren»");
+  assert.equal(await view.getByRole("button", { name: "Werte importieren" }).getAttribute("aria-describedby"), "est-import-error", "the button names the reason");
+  await hideToast(page);
+  await bannerError.evaluate((el) => {
+    el.dataset.seen = "1";
+  });
+  await view.locator("#est-km-2500").click();
+  await view.locator("#est-km-1750").click();
+  assert.equal(await bannerError.getAttribute("data-seen"), "1", "a new result keeps the line as it is (not read out again)");
+  await openSettingsTab("Preisschätzung");
+  assert.equal(await body.locator("#est-set-result").textContent(), importError, "the same line in the settings tab");
+  await closeSettings();
+  assert.equal(await bannerError.textContent(), importError, "still in the banner after the settings");
   await pickFile(page, view.getByRole("button", { name: "Werte importieren" }), PRICING_FIXTURE);
   await expectToast(page, "Kalkulation «Testwerte (erfunden)» übernommen (40 Werte) ✓");
+  assert.equal(await view.locator("[role=alert]").count(), 0, "gone with the next good import");
   await paste(LISTING_TEXT);
   assert.equal(norm(await view.locator("#est-paste-status").textContent()), "✓ Gefunden: Bezeichnung, Preis, Erstzulassung, km, PS, Treibstoff, Getriebe, Neupreis");
   const proposalRows = await estimateRows(view);
@@ -1279,6 +1310,30 @@ async function estimateFixesFlow(browser, url) {
   await margin3.press("Tab");
   assert.equal(await margin3.inputValue(), "29", "the old value is back");
   assert.equal((await pricing()).margins.find((m) => m.term === 3).pct, 29);
+  // NEW-final-1: a final text that is no number – a typo or a unit («2O», «5 %», «80x», «1,5 Rp»,
+  // «-0.15e») – passes a valid prefix on the way («2», «5» …): the value from before stays stored,
+  // while typing and once the field is left, and the field shows it again.
+  const profi = body.locator("summary", { hasText: "Profi: Wertverlust-Kurve" });
+  for (const [label, keys, valueOf] of [
+    ["3 Mte · Mindestmarge %", "2O", (p) => p.margins.find((m) => m.term === 3).pct],
+    ["Zins % p.a.", "5 %", (p) => p.interestPct],
+    ["Wertverlust-Abdeckung %", "80x", (p) => p.depreciationCoveragePct],
+    ["Unterhalt Rp/km", "1,5 Rp", (p) => p.maintenance.perKmRp],
+    ["2. Jahr (year2)", "-0.15e", (p) => p.depreciation.year2],
+  ]) {
+    const input = body.getByLabel(label, { exact: true });
+    if (!(await input.isVisible())) await profi.click();
+    const old = valueOf(await pricing());
+    const shown = await input.inputValue();
+    await input.click();
+    await page.keyboard.press("Control+A");
+    await input.pressSequentially(keys, { delay: 30 });
+    assert.equal(valueOf(await pricing()), old, `«${keys}» in «${label}»: no valid prefix stored while typing`);
+    assert.ok(await input.evaluate((el) => el.classList.contains("is-invalid")), `«${keys}» in «${label}» is marked`);
+    await input.press("Tab");
+    assert.equal(await input.inputValue(), shown, `«${label}»: the value from before is back`);
+    assert.equal(valueOf(await pricing()), old, `«${label}»: and stays stored`);
+  }
   const terms = body.getByLabel("Laufzeiten zur Auswahl (Monate, mit Komma)", { exact: true });
   await terms.click();
   await page.keyboard.press("End");
@@ -1306,6 +1361,9 @@ async function estimateFixesFlow(browser, url) {
   await page.locator("#estimate-button").click();
   assert.equal(norm(await view.locator(".est-banner p").textContent()), "Kalkulation «Testwerte (erfunden)» ist als ungeprüft markiert – Übernahme gesperrt.");
   assert.ok(await transferToggle.isDisabled());
+  // NEW-final-4: the table and the blocked buttons say the same (no «BEISPIEL», no «import first»).
+  assert.match(norm(await view.locator(".est-table caption").textContent()), / · UNGEPRÜFT$/);
+  for (const btn of [transferToggle, copyButton]) assert.equal(await btn.getAttribute("title"), "Kalkulation unter Einstellungen als geprüft markieren");
   await view.getByRole("button", { name: "Einstellungen öffnen" }).click();
   assert.equal(await page.locator("#settings-tabs [aria-selected=true]").textContent(), "Preisschätzung");
   await page.locator("#est-set-checked").check();
@@ -1320,6 +1378,28 @@ async function estimateFixesFlow(browser, url) {
   await expectToast(page, "Einstellungen importiert: Testdaten (fiktiv) · Kalkulation «Testwerte (erfunden)» behalten");
   calc = await pricing();
   assert.ok(calc.label === "Testwerte (erfunden)" && calc.example === false, "example values never replace a checked calculation");
+  // NEW-final-2: a calculation of its own in a settings file is checked as strictly as a calculation
+  // file. Incomplete or out of range: the current one stays (the toast and the settings tab say why),
+  // nothing is filled up with example values. Complete: it replaces the current one, imported today.
+  const settingsFile = JSON.parse(await readFile(SETTINGS_FIXTURE, "utf8"));
+  const calcFile = JSON.parse(await readFile(PRICING_FIXTURE, "utf8"));
+  const importSettingsWith = (pricingData) => pickFile(page, body.getByRole("button", { name: "Einstellungen importieren" }), jsonFile({ ...settingsFile, pricing: pricingData }));
+  await importSettingsWith({ label: "Kollegen-Kalkulation", example: false });
+  await expectToast(page, "Einstellungen importiert: Testdaten (fiktiv) · Kalkulation in der Datei ungültig (Fehlende Felder: paymentFeePct, margins, cheapBonus.belowChf, cheapBonus.addPct, cheapBonus.basis, depreciation.base, depreciation.year1, depreciation.year2, depreciation.later, depreciation.kmFactor (+12 weitere)) – «Testwerte (erfunden)» behalten");
+  assert.deepEqual(await pricing(), calc, "incomplete: the calculation stays as it was");
+  const outOfRange = "Kalkulation in der Datei ungültig (Ungültiger Wert: interestPct (erlaubt 0–60)) – «Testwerte (erfunden)» behalten";
+  await importSettingsWith({ ...calcFile, label: "Kollegen-Kalkulation", interestPct: 80 });
+  await expectToast(page, `Einstellungen importiert: Testdaten (fiktiv) · ${outOfRange}`);
+  assert.deepEqual(await pricing(), calc, "out of range: not corrected either");
+  await openSettingsTab("Preisschätzung");
+  assert.equal(await body.locator("#est-set-result").textContent(), outOfRange, "the reason stays in the settings tab");
+  await openSettingsTab("Daten & Import");
+  await importSettingsWith({ ...calcFile, label: "Kollegen-Kalkulation", interestPct: 3.9, example: false, importedAt: "2025-01-02" });
+  await expectToast(page, "Einstellungen importiert: Testdaten (fiktiv) · Kalkulation ersetzt durch «Kollegen-Kalkulation»");
+  const taken = await pricing();
+  assert.deepEqual([taken.label, taken.interestPct, taken.example, taken.importedAt], ["Kollegen-Kalkulation", 3.9, false, todayIso()], "complete: taken, imported today");
+  await importSettingsWith({ ...calcFile, example: false });
+  await expectToast(page, "Einstellungen importiert: Testdaten (fiktiv) · Kalkulation ersetzt durch «Testwerte (erfunden)»");
   // NUM-3: no VAT rate: the estimate falls back to 8.1 %, the offer would not → blocked.
   await openSettingsTab("Standards");
   await body.getByLabel("MwSt-Satz (%)").fill("");
@@ -1474,6 +1554,12 @@ async function estimateHardeningFlow(browser, url) {
   await expectToast(page, "Inserat-Daten konnten nicht gelesen werden.");
   await hashImport({ v: 1, url: "https://www.example.org/ratgeber/autokauf" });
   await expectToast(page, "Inserat-Daten konnten nicht gelesen werden.");
+  // SEC-7 / NEW-security-1: a name only – the title of a page that is no listing, the name in a portal
+  // link – without price, first registration, km or power changes nothing either, and says why.
+  await hashImport({ v: 1, url: "https://mail.example.test/inbox?folder=INBOX", title: "Posteingang – Webmail", text: "Posteingang\nEntwürfe\nGesendet" });
+  await expectToast(page, "Keine Fahrzeugdaten gefunden – ist das ein Inserat?");
+  await hashImport({ v: 1, url: "https://www.autoscout24.ch/de/d/bmw-x3-muster-10000001" });
+  await expectToast(page, "Keine Fahrzeugdaten gefunden – ist das ein Inserat?");
   assert.equal(await page.evaluate(() => location.hash), "");
   assert.deepEqual(await stored(), before, "estimate unchanged (car and dealer wish)");
   assert.equal(await view.locator(".est-adjust").count(), 1, "dealer wish still shown");
@@ -1538,11 +1624,27 @@ async function estimateHardeningFlow(browser, url) {
   // VIS-12: number and unit stay together where a line may wrap.
   assert.ok((await view.locator("#est-paste-hint").textContent()).includes("(Mac:\u00a0⌘)"), "«(Mac: ⌘)» unbreakable");
   assert.match(await view.locator(".est-bd-context").textContent(), /\([+−]?\d+\u00a0%\)$/, "«(−11 %)» unbreakable");
+  // NEW-vis-2: «→ ≈ 22’681» and «unter CHF 30’000» as well (this car costs less than CHF 30’000).
+  assert.match(await view.locator(".est-bd-context").textContent(), / heute \u2192\u00a0\u2248\u00a0\d[\d\u2019]* nach /, "«→ ≈ 22’681» unbreakable");
+  assert.ok((await view.locator(".est-infos li").allTextContents()).includes("Mindestmarge +2\u00a0%-Punkte (unter CHF\u00a030\u2019000)."), "«unter CHF 30’000» unbreakable");
 
   // VIS-10 / VIS-14: settings rows line up; a term without a price says why, under the table.
   await page.click("#settings-button");
   await page.locator("#settings-tabs button", { hasText: "Preisschätzung" }).click();
   const body = page.locator("#settings-body");
+  // NEW-vis-1: after the reload (no import result yet) no tab shows a stray «null».
+  const strayNull = () => body.evaluate((el) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let found = 0;
+    while (walker.nextNode()) if (walker.currentNode.nodeValue.trim() === "null") found += 1;
+    return found;
+  });
+  assert.equal(await strayNull(), 0, "Preisschätzung: no text «null»");
+  for (const tab of ["Firma", "Team", "Standards", "Texte", "Design", "Fahrzeugkatalog", "Daten & Import"]) {
+    await page.locator("#settings-tabs button", { hasText: tab }).click();
+    assert.equal(await strayNull(), 0, `${tab}: no text «null»`);
+  }
+  await page.locator("#settings-tabs button", { hasText: "Preisschätzung" }).click();
   const rows = await body.locator(".est-set-row").evaluateAll((list) => list.map((row) => [...row.querySelectorAll("input")].map((input) => Math.round(input.getBoundingClientRect().top))));
   for (const tops of rows) assert.ok(tops.length < 2 || tops.every((top) => top === tops[0]), `settings row inputs in line (${tops})`);
   await body.getByLabel("Zuschlag günstige Autos: + %-Punkte").fill("60");
@@ -1606,8 +1708,22 @@ async function estimateLayoutFlow(browser, url) {
       });
       assert.deepEqual(shown, ["#est-transfer-toggle visible", "#est-copy-button visible"], `actions without scrolling at ${width}×${height}`);
     }
-    // The transfer panel opens below the actions.
+    // The transfer panel opens below the actions. NEW-vis-4: on a laptop screen the result column
+    // brings it into view – «Neue Offerte» and the toggle visible – and the page does not move.
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await view.locator("#est-result").evaluate((el) => el.scrollTo(0, 0));
     await view.locator("#est-transfer-toggle").click();
+    const inView = await page.evaluate(() => {
+      const column = document.querySelector("#est-result").getBoundingClientRect();
+      const shown = (el) => {
+        const r = el.getBoundingClientRect();
+        return r.top >= Math.max(0, column.top) && r.bottom <= Math.min(innerHeight, column.bottom);
+      };
+      const newOffer = [...document.querySelectorAll("#est-transfer button")].find((b) => b.textContent === "Neue Offerte");
+      return { toggle: shown(document.querySelector("#est-transfer-toggle")), newOffer: shown(newOffer), pageScroll: window.scrollY };
+    });
+    assert.deepEqual(inView, { toggle: true, newOffer: true, pageScroll: 0 }, "transfer panel in view at 1366×768");
     const below = await page.evaluate(() => document.querySelector("#est-transfer").getBoundingClientRect().top >= document.querySelector("#est-copy-button").getBoundingClientRect().bottom);
     assert.ok(below, "transfer panel below the actions");
 
@@ -1653,6 +1769,19 @@ async function estimateLayoutFlow(browser, url) {
     });
     for (const key of ["km", "term", "pill", "zustand", "header"]) assert.notEqual(forced[key][0], forced[key][1], `forced colours: ${key} selected ≠ not selected`);
     assert.equal(forced.row, "solid", "forced colours: the selected row is outlined");
+    // NEW-vis-3: their focus ring (by keyboard) is a system colour as well – not the brand colour, which
+    // has 2.9:1 on a light Canvas: a pressed km chip and term chip, the selected pill, the Zustand.
+    for (const [from, target] of [["#est-km-1000", "#est-km-1750"], ["#est-term-6", "#est-term-12"], ["#est-row-6", "#est-row-12"], ["#est-f-title", "#est-condition-used"]]) {
+      await view.locator(from).focus();
+      await page.keyboard.press("Tab");
+      const ring = await page.evaluate((sel) => {
+        const el = document.querySelector(sel);
+        const mark = el.matches("input") ? el.nextElementSibling : el; // a radio's ring is on its label text
+        return { focused: document.activeElement === el, color: getComputedStyle(mark).outlineColor, style: getComputedStyle(mark).outlineStyle, canvas: getComputedStyle(document.body).backgroundColor };
+      }, target);
+      assert.ok(ring.focused && ring.style === "solid", `forced colours: ${target} focused by keyboard`);
+      assert.ok(contrastRatio(ring.color, ring.canvas) >= 3, `forced colours: focus ring of ${target} ${ring.color} on ${ring.canvas}`);
+    }
     await page.emulateMedia({ forcedColors: "none" });
 
     // VIS-3: Shift+Tab back to the header – no focused control ends up under the sticky header.
@@ -1716,6 +1845,19 @@ async function estimateLayoutFlow(browser, url) {
     const fit = await view.locator(".est-table-wrap").evaluate((el) => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }));
     assert.ok(fit.scrollWidth <= fit.clientWidth, `table fits at 320px with big prices (${fit.scrollWidth} > ${fit.clientWidth})`);
     await assertNoHorizontalScroll(page, "320px with big prices");
+    // NEW-vis-5: a «Bitte prüfen» item that wraps keeps its bullet on its first line.
+    await view.getByLabel("Inserat einfügen").fill(["Opel Muster Astra Sports Tourer", "CHF 18'300.–", "Treibstoff", "Benzin"].join("\n"));
+    await view.getByRole("button", { name: "Übernehmen", exact: true }).click();
+    const bullets = await view.locator(".est-checklist li").evaluateAll((items) => items.filter((li) => li.querySelector("button")).map((li) => {
+      const button = li.querySelector("button");
+      const probe = document.createElement("span"); // empty: sits on the line that has the bullet
+      li.insertBefore(probe, button);
+      const offset = probe.getBoundingClientRect().top - button.getBoundingClientRect().top;
+      probe.remove();
+      return { wrapped: button.getBoundingClientRect().height > 2 * parseFloat(getComputedStyle(button).fontSize), offset: Math.round(offset) };
+    }));
+    assert.ok(bullets.some((item) => item.wrapped), `an item wraps at 320px (${JSON.stringify(bullets)})`);
+    assert.ok(bullets.every((item) => Math.abs(item.offset) < 6), `bullets on the first line (${JSON.stringify(bullets)})`);
     // SEC-9: an import error names a long key cut to 40 characters – on a 320px phone the toast wraps
     // it instead of letting it run past the screen.
     await page.click("#settings-button");

@@ -77,7 +77,8 @@ globalThis.CarifyListing = (function () {
   // The listing link as it may go into offers and the dealer text: safeUrl, never a #fragment. On
   // AutoScout24 and Autolina (with or without www) the listing id is in the path, so the whole query goes.
   // Other hosts keep their query without tracking, referral and session parameters (utm_*, fbclid, gclid,
-  // mc_*, ref, sid, session or token names) and without ";jsessionid=…" in the path.
+  // mc_*, ref, sid, session or token names) and without ";jsessionid=…" in the path. The bookmarklet keeps
+  // a copy of TRACKING_PARAM (collectListing).
   const PORTAL_HOSTS = new Set(["autoscout24.ch", "www.autoscout24.ch", "autolina.ch", "www.autolina.ch"]);
   const TRACKING_PARAM =
     /^(?:utm_|mc_)|^(?:fbclid|gclid|gclsrc|dclid|gbraid|wbraid|msclkid|yclid|igshid|twclid|ttclid|_ga|_gl|_hsenc|_hsmi|mkt_tok|ref|ref_?src|referrer|referer|sid|ssid)$|sess|token|_sid$/;
@@ -431,15 +432,18 @@ globalThis.CarifyListing = (function () {
   // Text parser
   // ---------------------------------------------------------------------------
   //
-  // 1. Lines: line breaks and table cells (copied with tabs) give one line each.
+  // 1. Lines: line breaks and table cells (copied with tabs) give one line each, and so does each fact of a
+  //    line of key facts ("06.2021 · 41'200 km · 150 PS").
   // 2. Labels: "Label value", "Label: value" or the label alone with the value on the next line. Labels
   //    win over unlabelled values. A row that looks like a label but holds something else (mileage per
-  //    year, charging power, a search range) gives nothing and keeps its value line from the fallbacks.
+  //    year, charging power, a search range, a price with leasing or a trade-in bonus) gives nothing and
+  //    keeps its value line from the fallbacks.
   // 3. Main region: the listing's own title and price box anchor it. It ends at the first block that
   //    looks like another listing card (a brand-led title with a price right below it) or at a "similar
   //    listings" heading followed by one; everything below belongs to other cars.
   // 4. Fallbacks: unlabelled values inside the main region only, never from a line that belongs to a
-  //    label or sits right under a warranty, charging, inspection, leasing or new-price heading.
+  //    label or sits right under a warranty, charging, inspection, leasing or new-price heading. The
+  //    listing's own price box comes first.
 
   // Labels (lower case) per vehicle field.
   const LABELS = {
@@ -472,10 +476,39 @@ globalThis.CarifyListing = (function () {
   );
   const NUMERIC = new Set(["price", "newPrice", "km", "ps", "firstReg"]);
   const DATA_FIELDS = new Set(["firstReg", "km", "ps", "fuel", "gearbox", "isNew", "price", "newPrice"]);
+  // The rows of the listing's data section ("Fahrzeugdaten"), without the price rows.
+  const ROW_FIELDS = new Set(["firstReg", "km", "ps", "fuel", "gearbox", "isNew"]);
+  const dataRow = (lab) => !!lab && !lab.skip && ROW_FIELDS.has(lab.field);
 
-  // "Preis auf Anfrage": there is no price, and no fallback may invent one.
+  // Skip words match as words, never inside another word: "statt" is not in "Ausstattung", "ultim" not in
+  // "Multimedia". A word counts where it begins a word or, as the head or tail of a German compound, where
+  // it ends one ("Garantieverlängerung", "Werksgarantie"). "^" marks a word that must begin a word ("range"
+  // is not in "Orange"), "=" one that must stand alone ("bis" is not in "Kombis"). Returns a regex source.
+  function words(list) {
+    return list
+      .split(",")
+      .map((w) => w.trim())
+      .map((w) => {
+        if (w[0] === "=") return `(?:^|[^a-zà-ÿ])(?:${w.slice(1)})(?![a-zà-ÿ])`;
+        if (w[0] === "^") return `(?:^|[^a-zà-ÿ])(?:${w.slice(1)})`;
+        return `(?:^|[^a-zà-ÿ])(?:${w})|(?:${w})(?![a-zà-ÿ])`;
+      })
+      .join("|");
+  }
+
+  // "Preis auf Anfrage": there is no price, and no fallback may invent one. A price row is "on request" only
+  // when that is all it says; "Preis für Winterräder auf Anfrage" is about something else.
   const ON_REQUEST = /anfrage|vereinbarung|demande|requête|richiesta|request/;
-  const ON_REQUEST_LINE = /^(?:auf anfrage|nach vereinbarung|sur demande|su richiesta|on request)[.!]?$/;
+  const ON_REQUEST_LINE = /^(?:auf anfrage|nach vereinbarung|sur demande|sur requête|su richiesta|on request)[.!]?$/;
+  // A price row that names financing or a condition before its amount is no price of the listing ("Preis mit
+  // Leasing", "Preis inkl. Eintauschprämie", "Prix avec reprise", "Prezzo con permuta"): the unlabelled price
+  // box wins.
+  const PRICE_CONDITION = new RegExp(
+    words(
+      "leasing, finanz, financ, kredit, crédit, credit, abzahl, raten, anzahlung, acompte, anticipo, eintausch, prämie, praemie, " +
+        "rabatt, flotte, aktion, bonus, reprise, remise, permuta, rottamaz, sconto, ^prime"
+    )
+  );
   // Search-filter rows ("Erstzulassung ab", "Kilometer bis", "Preis max.") name a range, not a value.
   const RANGE =
     /^(?:ab|bis|von|vom|min|minimum|mindestens|max|maximum|maximal|höchstens|unter|über|dès|à partir de|jusqu'?(?:à|au)?|da|fino(?: a| al)?|a partire da|from|to|up to|until|under|over)(?![a-zà-ÿ])/;
@@ -498,16 +531,24 @@ globalThis.CarifyListing = (function () {
   const KM_VALUE_LINE = /^\d[\d' .,]{0,9} ?km$/;
 
   // Words in front of the first amount that make a line no price line (fallback only).
+  const FROM_WORD = "|(?:^|[^a-zà-ÿ])(?:ab|dès|da|from) "; // "Leasing ab CHF 389.–"
   const LEAD_SKIP = new RegExp(
-    "neupreis|neuwagenpreis|katalogpreis|listenpreis|prix (?:à |du )?neuf|prix (?:de )?catalogue|prezzo (?:di |a |da )?(?:listino|nuovo)|" +
-      "prezzo (?:di )?catalogo|new price|list price|leasing|monat|mtl|mensualit|mois|mese|rat[ae](?![a-zà-ÿ])|" +
-      "(?:^|[^a-zà-ÿ])(?:ab|dès|da|from) |anzahlung|restwert|acompte|apport|anticipo|résiduelle|residuo|option|sonderausstattung|" +
-      "zubehör|accessoir|accessori|versicherung|assurance|assicura|garantie|garanzia|warranty|steuer|gebühr|frais|spese|bonus|" +
-      "prämie|rabatt|remise|sconto|marktwert|günstiger"
+    words(
+      "neupreis, neuwagenpreis, katalogpreis, listenpreis, prix (?:à |du )?neuf, prix (?:de )?catalogue, " +
+        "prezzo (?:di |a |da )?(?:listino|nuovo), prezzo (?:di )?catalogo, new price, list price, leasing, monat, ^mtl, mensualit, " +
+        "^mois, ^mese, rat[ae], anzahlung, restwert, acompte, ^apport, anticipo, résiduelle, residuo, option, sonderausstattung, " +
+        "zubehör, accessoir, accessori, versicherung, assurance, assicura, garantie, garanzia, warranty, steuer, gebühr, frais, spese, " +
+        "bonus, prämie, praemie, rabatt, remise, sconto, marktwert, günstiger, finanz, financ, kredit, crédit, credit, eintausch, " +
+        "reprise, permuta, rottamaz, flotte"
+    ) + FROM_WORD
   );
   // The same for the value line of a price label: "Preis" ⏎ "Leasing ab CHF 389.–/Mt." is no price.
-  const LABEL_LEAD_SKIP =
-    /leasing|monat|mtl|mensualit|rat[ae](?![a-zà-ÿ])|(?:^|[^a-zà-ÿ])(?:ab|dès|da|from) |anzahlung|restwert|acompte|anticipo|option|sonderausstattung|neupreis|katalogpreis|listenpreis/;
+  const LABEL_LEAD_SKIP = new RegExp(
+    words(
+      "leasing, monat, ^mtl, mensualit, rat[ae], anzahlung, restwert, acompte, anticipo, option, sonderausstattung, neupreis, " +
+        "katalogpreis, listenpreis"
+    ) + FROM_WORD
+  );
   // Words right before an amount that make it an old price, a new price or a saving: "statt CHF 45'600",
   // "Sie sparen CHF 8'700", "(Neupreis CHF 58'900)".
   const OLD_BEFORE = new RegExp(
@@ -522,37 +563,68 @@ globalThis.CarifyListing = (function () {
   const AMOUNT_LINE = /^(?:(?:chf|s?fr\.?) ?)?\d/;
   const AMOUNT_ONLY = /^(?:(?:chf|s?fr\.?) ?)?\d[\d'., ]{0,12}(?:[.,]?[-–—]{1,2})?(?: ?(?:chf|s?fr\.?))?$/;
 
-  // A value line right under one of these headings belongs to it, not to the listing's car.
+  // A value line right under one of these headings belongs to it, not to the listing's car. For the price:
+  // headings that make the amount below them something else (a new price, a leasing, financing, insurance or
+  // trade-in value, an option or package, a saving, an old price, a fee). Badges ("Garantie", "Preis
+  // gesenkt") and headings that are a badge, a button or a tab ("Leasing möglich", "Versicherung berechnen",
+  // "Leasing") also stand right above the listing's own price box: there they do not count (headedOff).
+  const PRICE_HEAD = new RegExp(
+    words(
+      "neupreis, katalogpreis, neuwagenpreis, listenpreis, prix (?:à |du )?neuf, prix (?:de )?catalogue, " +
+        "prezzo (?:di |a |da )?(?:listino|nuovo), prezzo (?:di )?catalogo, new price, list price, leasing, finanz, financ, kredit, " +
+        "crédit, credit, anzahlung, restwert, rat[ae], monat, mensualit, acompte, ^apport, anticipo, résiduelle, residuo, eintausch, " +
+        "prämie, praemie, rabatt, bonus, remise, reprise, sconto, permuta, rottamaz, option, sonderausstattung, zubehör, accessoir, " +
+        "accessori, paket, package, pacchetto, ^pack, verlängerung, extension, estensione, prolongation, versicherung, assurance, " +
+        "assicura, ersparnis, sparen, économ, risparm, =(?:an)?statt, au lieu, invece, vorher, bisher, steuer, gebühr, frais, spese"
+    )
+  );
+  // A bare financing word is a tab or a link ("Übersicht", "Leasing", "Finanzierung") rather than a heading.
+  const TAB_WORD = /^(?:leasing|finanzierung|financement|finanziamento|financing|kredit|crédit|credito|credit)$/;
+  const PRICE_BADGE = new RegExp(
+    words("garantie, garanzia, warranty, service, gesenkt, reduziert, baissé, ridotto, marktwert, marché, mercato")
+  );
+  // A heading with one of these words is a badge or a button: "Leasing möglich", "Leasing berechnen".
+  const BADGE_NOTE = new RegExp(
+    words(
+      "möglich, moeglich, possible, possibile, disponible, disponibile, available, verfügbar, berechnen, rechner, calculer, " +
+        "calcola, calculate, anfragen, inklusive, inklusiv, inclus, incluso, included"
+    )
+  );
   const PREV_SKIP = {
-    price: new RegExp(
-      "neupreis|katalogpreis|neuwagenpreis|listenpreis|prix (?:à |du )?neuf|prix (?:de )?catalogue|prezzo (?:di |a |da )?(?:listino|nuovo)|" +
-        "prezzo (?:di )?catalogo|new price|list price|leasing|anzahlung|restwert|rat[ae](?![a-zà-ÿ])|monat|mensualit|acompte|apport|" +
-        "anticipo|résiduelle|residuo|option|sonderausstattung|zubehör|accessoir|accessori|ersparnis|sparen|économ|risparm|versicherung|" +
-        "assurance|assicura|garantie|garanzia|warranty|service|statt|au lieu|invece|vorher|bisher|gesenkt|reduziert|baissé|ridotto|" +
-        "marktwert|marché|mercato|steuer|gebühr|frais|spese"
-    ),
+    price: new RegExp(PRICE_HEAD.source + "|" + PRICE_BADGE.source),
     km: new RegExp(
-      "garantie|garanzia|guarantee|warranty|reichweite|range|autonomie|autonomia|wltp|service|wartung|intervall|inspektion|zahnriemen|" +
-        "courroie|distribution|cinghia|tagliando|révision|revisione|laufzeit|bis|" + PER_YEAR.source
+      words(
+        "garantie, garanzia, guarantee, warranty, reichweite, ^range, autonomie, autonomia, wltp, service, wartung, intervall, " +
+          "inspektion, zahnriemen, courroie, distribution, cinghia, tagliando, révision, revisione, laufzeit, =bis"
+      ) +
+        "|" +
+        PER_YEAR.source
     ),
     firstReg: new RegExp(
-      "garantie|garanzia|guarantee|warranty|mfk|expertis|service|wartung|gültig|valable|valid|bis|jusqu|fino|prochaine|nächste|letzte|" +
-        "dernière|derniere|ultim|prossim|collaudo|revisione|tagliando|controllo|inspektion|prüfung|abgas|batterie|akku|verfügbar|" +
-        "lieferbar|available|disponib|inseriert|aktualisiert|publi|modelljahr|année modèle|anno modello|model year"
+      words(
+        "garantie, garanzia, guarantee, warranty, mfk, expertis, service, wartung, gültig, valable, ^valid, =bis, jusqu, ^fino, " +
+          "prochaine, nächste, letzte, dernière, derniere, ^ultim, ^prossim, collaudo, revisione, tagliando, controllo, inspektion, " +
+          "prüfung, abgas, batterie, akku, verfügbar, lieferbar, available, disponib, inseriert, aktualisiert, ^publi, modelljahr, " +
+          "année modèle, anno modello, model year"
+      )
     ),
     ps: POWER_SKIP,
   };
   // Lines that are no source for an unlabelled value at all.
   const KM_SKIP = new RegExp(
-    "km/h|/100|[a-zà-ÿ] 100 ?km|kwh|reichweite|range|autonomie|autonomia|wltp|bis|garantie|garanzia|guarantee|warranty|service|" +
-      "wartung|intervall|" + PER_YEAR.source
+    "km/h|/100|[a-zà-ÿ] 100 ?km|kwh|" +
+      words("reichweite, ^range, autonomie, autonomia, wltp, =bis, garantie, garanzia, guarantee, warranty, service, wartung, intervall") +
+      "|" +
+      PER_YEAR.source
   );
   // "5 Jahre / 150'000 km", "24 Monate oder 50'000 km": a warranty or service limit, no mileage.
   const DURATION_KM = /\d ?(?:jahre?n?|monate?n?|mte?|ans?|mois|anni|anno|mesi|years?|months?)(?![a-zà-ÿ]).{0,24}km/;
   // Warranty, inspection, availability or posting dates are not the first registration.
   const REG_SKIP = new RegExp(
-    "garantie|garanzia|guarantee|warranty|mfk|expertise|service|wartung|gültig|valable|valid|bis|jusqu|fino|" +
-      "prochaine|nächste|verfügbar|lieferbar|available|disponib|inseriert|aktualisiert|publi"
+    words(
+      "garantie, garanzia, guarantee, warranty, mfk, expertise, service, wartung, gültig, valable, ^valid, =bis, jusqu, ^fino, " +
+        "prochaine, nächste, verfügbar, lieferbar, available, disponib, inseriert, aktualisiert, ^publi"
+    )
   );
   const KEY_FACT = /(?:^|[^\d./])\d{1,2}[./](?:19|20)\d{2}(?!\d)|\d ?(?:km|ps|ch|cv|kw)(?![a-zà-ÿ])/;
   // Whole lines that are only a fuel or a gearbox ("Elektro", "Plug-in-Hybrid (Benzin/Elektro)", "Automat").
@@ -570,7 +642,7 @@ globalThis.CarifyListing = (function () {
     "cambio manuale", "manual", "handschaltung",
   ]);
   // Condition shown as a badge or chip: a whole line. Registered cars (demo, day registration) are used.
-  // The short words ("Neu", "Nuovo") only count right at the title and price box.
+  // The short words ("Neu", "Nuovo") only count right at the title and price box (see condition()).
   const CONDITION_SHORT = new Map([["neu", true], ["neuf", true], ["neuve", true], ["nuovo", true], ["nuova", true], ["new", true]]);
   const CONDITION_LINES = new Map([
     ...["neuwagen", "neufahrzeug", "neues fahrzeug", "véhicule neuf", "voiture neuve", "veicolo nuovo", "auto nuova", "new car", "brand new"].map((w) => [w, true]),
@@ -582,7 +654,8 @@ globalThis.CarifyListing = (function () {
   ]);
   // Chips copied without a space: "OccasionAb MFK", "NeuwagenSofort verfügbar".
   const CONDITION_GLUED = /^(Neuwagen|Neufahrzeug|Gebrauchtwagen|Occasion|Vorführwagen|Vorführfahrzeug|Tageszulassung|Usato|Nuovo|Neuf|Neu)(?=[A-ZÄÖÜÉ])/;
-  // Category in a breadcrumb right above the title: "Accueil › Occasions › Volkswagen › Tiguan".
+  // Category in a breadcrumb right above the title: "Accueil › Occasions › Volkswagen › Tiguan". As a whole
+  // line it is a menu or dealer link ("Occasionen"), no badge.
   const CATEGORY = new Map([
     ["occasion", false], ["occasions", false], ["occasionen", false], ["gebrauchtwagen", false], ["tageszulassungen", false],
     ["vorführwagen", false], ["voitures d'occasion", false], ["véhicules d'occasion", false], ["occasioni", false], ["usato", false],
@@ -638,15 +711,36 @@ globalThis.CarifyListing = (function () {
 
   const FIELDS = ["title", "make", "model", "isNew", "firstReg", "km", "ps", "fuel", "gearbox", "price", "priceVatExcl", "newPrice"];
 
-  // Lines without hidden characters; a tab separates two cells of a copied table row.
+  // Key facts written on one line ("06.2021 · 41'200 km · 150 PS · Benzin · Automat", "Erstzulassung: 03.2022 |
+  // Kilometer: 48'500 km | …", "•"): at least two of these separators. Titles and breadcrumbs stay whole.
+  const CHIP_SEPARATOR = / [·|•] /;
+
+  // Lines without hidden characters; a tab separates two cells of a copied table row, and a line of key facts
+  // gives one line per fact. orig: the number of the source line (cell) of each line, the same for the facts
+  // of one line.
   function toLines(text) {
     const lines = [];
+    const orig = [];
+    let source = 0;
     for (const raw of text.split(/\r\n|[\r\n\t\u0085\u2028\u2029]/)) {
       const piece = clean(raw);
       const line = (piece.includes("  ") ? piece.replace(/ {2,}/g, " ") : piece).trim();
-      if (line) lines.push(line);
+      if (!line) continue;
+      source += 1;
+      const parts = line.includes(" ") ? line.split(CHIP_SEPARATOR) : [];
+      if (parts.length < 3 || BRAND_RE.test(line.slice(0, 40).toLowerCase()) || /›|»| > /.test(line)) {
+        lines.push(line);
+        orig.push(source);
+        continue;
+      }
+      for (const part of parts) {
+        const fact = part.trim();
+        if (!fact) continue;
+        lines.push(fact);
+        orig.push(source);
+      }
     }
-    return lines;
+    return { lines, orig };
   }
 
   function parseField(field, value) {
@@ -714,8 +808,8 @@ globalThis.CarifyListing = (function () {
   // Label analysis of one line, or null when it is no label:
   // { field, rest, restLow, from, take: "same" | "next" | "none", skip, onRequest, unit }.
   // take: where the value stands (rest of the line, next line, nowhere). skip: a row of this field that
-  // holds no value of the listing's car (per-year mileage, charging power, a search range); it still owns
-  // its value line, so no fallback reads it.
+  // holds no value of the listing's car (per-year mileage, charging power, a search range, a price with
+  // financing or a condition); it still owns its value line, so no fallback reads it.
   function readLabel(line, low) {
     const m = LABEL_RE.exec(low);
     if (!m) return null;
@@ -727,9 +821,19 @@ globalThis.CarifyListing = (function () {
     if ((field === "make" || field === "model") && rest && !/^ ?:/.test(after)) return null;
     const lab = { field, rest, restLow, from: line.length - rest.length, take: "same", skip: false, onRequest: false, unit: "" };
     if (field === "price") {
-      if (ON_REQUEST.test(restLow)) {
+      // "Preis auf Anfrage", "Preis (CHF): auf Anfrage"
+      if (ON_REQUEST_LINE.test(restLow.replace(/^\([^)\d]{0,30}\)[\s:]*|\s*\([^)\d]{0,30}\)$/g, ""))) {
         lab.onRequest = true;
         lab.take = "none";
+        return lab;
+      }
+      // Before the amount: "Preis mit Leasing CHF 29'400.–", "Prezzo con leasing" ⏎ amount, "Preis für
+      // Winterräder auf Anfrage" (no value of its own). After it ("CHF 27'900.–, Eintausch möglich") it is a note.
+      const noVat = restLow.replace(VAT_RATE, "");
+      const head = noVat.replace(/\d[\s\S]*$/, "");
+      if (ON_REQUEST.test(head) || PRICE_CONDITION.test(head)) {
+        lab.skip = true;
+        lab.take = ON_REQUEST.test(head) ? "none" : head !== noVat ? "same" : rest.length <= 40 ? "next" : "none";
         return lab;
       }
       if (rest && !PRICE_QUALIFIER.test(restLow)) return null;
@@ -776,7 +880,8 @@ globalThis.CarifyListing = (function () {
       const bare = low.slice(from).replace(VAT_RATE, " ");
       const t = findNumber(bare, () => true);
       if (t && !AFTER_SKIP.test(bare.slice(t.end, t.end + 24))) return { value: fin(t.value), at };
-      return { value: null, at, onRequest: ON_REQUEST.test(bare) };
+      // "Preis" ⏎ "auf Anfrage", but not a button "Finanzierung anfragen"
+      return { value: null, at, onRequest: ON_REQUEST_LINE.test(bare.trim()) };
     }
     if (lab.field === "newPrice") {
       const tok = newPriceIn(low, from);
@@ -791,7 +896,7 @@ globalThis.CarifyListing = (function () {
   // The text split into lines, with a label analysis per line and, for every value line, the index of
   // the label it belongs to (owner, -1 for none).
   function prepare(text) {
-    const lines = toLines(text);
+    const { lines, orig } = toLines(text);
     const n = lines.length;
     const lows = lines.map((line) => line.toLowerCase());
     const labels = lines.map((line, i) => readLabel(line, lows[i]));
@@ -803,8 +908,12 @@ globalThis.CarifyListing = (function () {
       if (lab.skip && lab.field === "km") {
         for (let j = i + 2; j < n && j < i + 14 && !labels[j] && KM_VALUE_LINE.test(lows[j]); j += 1) owner[j] = i;
       }
+      // "Prezzo con leasing" ⏎ "Info" ⏎ amount: a price row with a condition also owns an amount one line further
+      if (lab.skip && lab.field === "price" && !/\d/.test(lows[i + 1]) && i + 2 < n && !labels[i + 2] && AMOUNT_LINE.test(lows[i + 2])) {
+        owner[i + 2] = i;
+      }
     }
-    return { lines, lows, labels, owner, n, titles: new Array(n), end: n, onRequest: false, newFromLabel: false };
+    return { lines, lows, labels, owner, orig, n, titles: new Array(n), end: n, onRequest: false, onRequestAt: -1, newFromLabel: false };
   }
 
   function titleAt(ctx, i) {
@@ -820,11 +929,23 @@ globalThis.CarifyListing = (function () {
   // An amount at the start of a line that can be a listing price ("CHF 41'900.–", "41'900.– CHF").
   const amountLine = (low) => AMOUNT_LINE.test(low) && priceIn(low, 1000, 0, LEAD_SKIP) !== null;
 
+  // Can line i-1 be a heading of line i? Not when either is a fact of a line of key facts.
+  const underHeading = (ctx, i) => i > 0 && ctx.orig[i - 1] !== ctx.orig[i] && !(i > 1 && ctx.orig[i - 2] === ctx.orig[i - 1]);
+
+  // A heading right above line i that makes its amount something else than the listing's price
+  // ("Leasingpreis", "Anzahlung", "Garantieverlängerung", "statt"); a badge, a button or a tab ("Garantie",
+  // "Leasing möglich", "Leasing") is none.
+  function headedOff(ctx, i) {
+    if (!underHeading(ctx, i)) return false;
+    const prev = ctx.lows[i - 1];
+    return prev.length <= 50 && !/\d/.test(prev) && PRICE_HEAD.test(prev) && !BADGE_NOTE.test(prev) && !TAB_WORD.test(prev);
+  }
+
   // Price box on line j: 0 no, 1 a price, 2 "Preis auf Anfrage".
   function priceBox(ctx, j) {
     const lab = ctx.labels[j];
     if (lab) {
-      if (lab.field !== "price") return 0;
+      if (lab.field !== "price" || lab.skip) return 0;
       if (lab.onRequest) return 2;
       const v = labelValue(ctx, j);
       if (v && v.onRequest) return 2;
@@ -832,33 +953,100 @@ globalThis.CarifyListing = (function () {
     }
     if (ctx.owner[j] >= 0) return 0;
     if (ON_REQUEST_LINE.test(ctx.lows[j])) return 2;
-    return amountLine(ctx.lows[j]) ? 1 : 0;
+    return amountLine(ctx.lows[j]) && !headedOff(ctx, j) ? 1 : 0;
   }
 
-  // The listing's own price box (the first one with a brand-led title at most 4 lines above or below it)
-  // and its title: { box, title, request }. A lone "Auf Anfrage" line only counts right under a title.
-  function anchor(ctx) {
-    for (let j = 0; j < ctx.n; j += 1) {
-      const box = priceBox(ctx, j);
-      if (!box) continue;
-      let title = -1;
-      for (let k = j - 1; k >= 0 && k >= j - 4 && title < 0; k -= 1) if (titleAt(ctx, k)) title = k;
-      if (title < 0 && box === 2 && !ctx.labels[j]) continue;
-      for (let k = j + 1; k < ctx.n && k <= j + 4 && title < 0; k += 1) if (titleAt(ctx, k)) title = k;
-      return { box: j, title, request: box === 2 };
+  // The amount of the price box on line j, or null.
+  function boxPrice(ctx, j) {
+    if (ctx.labels[j]) {
+      const v = labelValue(ctx, j);
+      return v ? v.value : null;
     }
-    return { box: -1, title: -1, request: false };
+    const t = priceIn(ctx.lows[j], 1000, 0, LEAD_SKIP);
+    return t ? t.value : null;
   }
 
-  // A brand-led title with a short price line at most 3 lines below it and no price label in between:
-  // another car.
-  function cardAt(ctx, k, mainKey) {
+  // The nearest brand-led title at most 4 source lines above (dir -1) or below (dir 1) line j, or -1.
+  function titleNear(ctx, j, dir) {
+    for (let k = j + dir, steps = 0; k >= 0 && k < ctx.n && steps < 12 && Math.abs(ctx.orig[k] - ctx.orig[j]) <= 4; k += dir, steps += 1) {
+      if (titleAt(ctx, k)) return k;
+    }
+    return -1;
+  }
+
+  // After the price box c, up to the next card or "similar listings" heading (at most 60 lines): does a
+  // labelled data row of the listing follow? { data, card } (card: the title line of that next card or -1).
+  function dataAfter(ctx, c) {
+    const t = c.title >= 0 ? titleAt(ctx, c.title) : null;
+    const key = t ? titleKey(t) : "";
+    const price = c.request ? null : boxPrice(ctx, c.box);
+    const start = Math.max(c.box, c.title) + 1;
+    for (let k = start; k < ctx.n && k < start + 60; k += 1) {
+      if (dataRow(ctx.labels[k])) return { data: true, card: -1 };
+      if (headingAt(ctx, k, key)) break;
+      if (cardAt(ctx, k, key, price)) return { data: false, card: k };
+    }
+    return { data: false, card: -1 };
+  }
+
+  const MAX_BOXES = 16;
+
+  // The listing's own price box and its title: { box, title, request, other }. A box is a price line, a
+  // price row or "Preis auf Anfrage", with a brand-led title at most 4 lines above or below it; a lone "Auf
+  // Anfrage" line only counts right under a title. The first box wins, unless it is one of a strip of cards
+  // above the listing (a sponsored car, "Zuletzt angesehen"): then the next box of a similar price wins, the
+  // first one that is followed by the listing's labelled data rows. Boxes under a "similar listings" heading
+  // after such rows are other cars. make (from the portal's page title or link) narrows the boxes to those
+  // whose title names it; when no box names it and the first one names another make, there is no box:
+  // other is true.
+  function anchor(ctx, make) {
+    const none = { box: -1, title: -1, request: false, other: false };
+    const boxes = [];
+    let data = false; // a labelled data row seen: the boxes under a "similar listings" heading after it are other cars
+    for (let j = 0; j < ctx.n && boxes.length < MAX_BOXES; j += 1) {
+      if (dataRow(ctx.labels[j])) data = true;
+      else if (data && headingAt(ctx, j, "")) break;
+      const kind = priceBox(ctx, j);
+      if (!kind) continue;
+      let title = titleNear(ctx, j, -1);
+      if (title < 0 && kind === 2 && !ctx.labels[j]) continue;
+      if (title < 0) title = titleNear(ctx, j, 1);
+      boxes.push({ box: j, title, request: kind === 2, other: false });
+    }
+    if (!boxes.length) return none;
+    let pool = boxes;
+    if (make) {
+      const named = boxes.filter((b) => b.title >= 0 && titleAt(ctx, b.title).make === make);
+      if (named.length) pool = named;
+      else if (boxes[0].title >= 0) return { ...none, other: true };
+    }
+    let c = pool[0];
+    for (let step = 0; step < MAX_BOXES; step += 1) {
+      const after = dataAfter(ctx, c);
+      if (after.data) return c;
+      const d = after.card >= 0 ? pool.find((b) => b.box > after.card && b.box <= after.card + 3) : undefined;
+      const cp = c.request ? null : boxPrice(ctx, c.box);
+      const dp = d && !d.request ? boxPrice(ctx, d.box) : null;
+      if (!d || cp === null || dp === null || dp < cp / 2) break;
+      c = d;
+    }
+    return pool[0];
+  }
+
+  // A brand-led title with a short price line at most 3 lines below it and no price label or other title in
+  // between: another car. Not when the amount is the listing's own price (name and price repeated in the
+  // description) or below a quarter of it (an option, a package, a warranty extension).
+  function cardAt(ctx, k, mainKey, mainPrice) {
     const t = titleAt(ctx, k);
     if (!t || titleKey(t) === mainKey || currencyAmounts(ctx.lows[k], 0).length) return false;
     for (let j = k + 1; j < ctx.n && j <= k + 3; j += 1) {
       const lab = ctx.labels[j];
       if (lab && (lab.field === "price" || lab.field === "newPrice")) return false;
-      if (!lab && ctx.lows[j].length <= 40 && amountLine(ctx.lows[j])) return true;
+      if (lab) continue;
+      if (titleAt(ctx, j)) return false;
+      const low = ctx.lows[j];
+      const tok = low.length <= 40 && AMOUNT_LINE.test(low) ? priceIn(low, 1000, 0, LEAD_SKIP) : null;
+      if (tok) return !(mainPrice > 0 && (tok.value === mainPrice || tok.value < mainPrice / 4));
     }
     return false;
   }
@@ -877,16 +1065,32 @@ globalThis.CarifyListing = (function () {
     return false;
   }
 
+  // A labelled data row of the listing within count lines from line from, before a "similar listings" heading.
+  function dataWithin(ctx, from, count, mainKey) {
+    for (let k = from; k < ctx.n && k < from + count; k += 1) {
+      if (dataRow(ctx.labels[k])) return true;
+      if (headingAt(ctx, k, mainKey)) return false;
+    }
+    return false;
+  }
+
   // End of the main region (exclusive). It is only cut after the main data: the price box, or at least
-  // two key facts (labelled rows, dates, km or power values) when there is no price box.
+  // two key facts (labelled rows, dates, km or power values) when there is no price box. Before the
+  // listing's first labelled data row (in the description) an option or the repeated price is no card (see
+  // cardAt), and a card only cuts when no such row follows within 40 lines: else it is something in the
+  // description above the data section ("BMW M Sportpaket" ⏎ "CHF 4'500.–"). After that row every card cuts.
   function regionEnd(ctx, main) {
     const mainTitle = main.title >= 0 ? titleAt(ctx, main.title) : null;
     const mainKey = mainTitle ? titleKey(mainTitle) : "";
+    const mainPrice = main.box >= 0 && !main.request ? boxPrice(ctx, main.box) : null;
     let anchored = main.box >= 0;
     let facts = 0;
+    let data = false;
     for (let k = Math.max(main.box, main.title) + 1; k < ctx.n; k += 1) {
-      if (anchored && (cardAt(ctx, k, mainKey) || headingAt(ctx, k, mainKey))) return k;
+      if (anchored && headingAt(ctx, k, mainKey)) return k;
+      if (anchored && cardAt(ctx, k, mainKey, data ? null : mainPrice) && (data || !dataWithin(ctx, k + 1, 40, mainKey))) return k;
       const lab = ctx.labels[k];
+      if (dataRow(lab)) data = true;
       if (!anchored && (lab ? DATA_FIELDS.has(lab.field) : KEY_FACT.test(ctx.lows[k])) && (facts += 1) >= 2) anchored = true;
     }
     return ctx.n;
@@ -933,17 +1137,21 @@ globalThis.CarifyListing = (function () {
   // are noted in `dropped` and the search goes on.
   function labelled(ctx, dropped) {
     const hits = {};
+    const onRequest = (i) => {
+      ctx.onRequest = true;
+      if (ctx.onRequestAt < 0) ctx.onRequestAt = i;
+    };
     for (let i = 0; i < ctx.end; i += 1) {
       const lab = ctx.labels[i];
       if (!lab || lab.skip) continue;
       if (lab.onRequest) {
-        ctx.onRequest = true;
+        onRequest(i);
         continue;
       }
       if (hits[lab.field] !== undefined) continue;
       const v = labelValue(ctx, i);
       if (!v) continue;
-      if (v.onRequest) ctx.onRequest = true;
+      if (v.onRequest) onRequest(i);
       if (v.value === null) continue;
       if (!plausibleValue(lab.field, v.value)) {
         dropped.add(lab.field);
@@ -957,34 +1165,61 @@ globalThis.CarifyListing = (function () {
   }
 
   // A line that may hold an unlabelled value: no label, no label's value line, and not right under a
-  // heading that makes it something else ("Werksgarantie" ⏎ "5 Jahre / 150'000 km").
+  // heading that makes it something else ("Werksgarantie" ⏎ "5 Jahre / 150'000 km"). A fact of a line of key
+  // facts ("… · MFK") is no heading.
   function usable(ctx, i, prevSkip) {
     if (ctx.labels[i] || ctx.owner[i] >= 0) return false;
+    if (!underHeading(ctx, i)) return true;
     const prev = ctx.lows[i - 1];
-    return prev === undefined || prev.length > 50 || /\d/.test(prev) || !prevSkip.test(prev);
+    return prev.length > 50 || /\d/.test(prev) || !prevSkip.test(prev);
   }
 
-  // Unlabelled values inside the main region, only for fields no label provided.
-  function fallbacks(ctx, hits) {
+  // A note between an old and a new price: "-7 %", "Preis gesenkt", "Aktionspreis", "Sie sparen …", "Jetzt".
+  const DROP_NOTE = /^[^a-zà-ÿ]*$|preis|prix|prezzo|price|aktion|promo|gesenkt|reduziert|baiss|ridott|sparen|économ|risparm|jetzt|maintenant|adesso|now(?![a-z])/;
+  // A badge that announces a price drop: the price box below it shows the old price first.
+  const DROP_BADGE = new RegExp(words("gesenkt, reduziert, preissenkung, baissé, ridotto, reduced, price drop"));
+
+  // The price on line i (before end): { tok, at } or null. A price drop copied as two lines, the old price
+  // first: the second, lower amount is the price. Up to `gap` lines may stand between them: notes about the
+  // drop without a price or VAT note ("-7 %", "Sie sparen CHF 2'000.–"; after "inkl. MwSt." comes the price
+  // excl. VAT), under a price-drop badge any such lines.
+  function priceAt(ctx, i, end, gap, dropped) {
+    const { lows } = ctx;
+    const tok = priceIn(lows[i], 1000, 0, LEAD_SKIP);
+    if (!tok) return null;
+    for (let j = i + 1; j < end && j <= i + gap && AMOUNT_ONLY.test(lows[i]); j += 1) {
+      if (AMOUNT_LINE.test(lows[j]) && usable(ctx, j, PREV_SKIP.price)) {
+        const next = priceIn(lows[j], 1000, 0, LEAD_SKIP);
+        if (next && next.value < tok.value && next.value >= tok.value / 2) return { tok: next, at: j };
+      }
+      const note = !ctx.labels[j] && !titleAt(ctx, j) && vatMark(lows[j]) === null && !priceIn(lows[j], 1000, 0, LEAD_SKIP);
+      if (!note || !(dropped || DROP_NOTE.test(lows[j]))) break;
+    }
+    return { tok, at: i };
+  }
+
+  // Unlabelled values inside the main region, only for fields no label provided. The price: the listing's
+  // own unlabelled price box first, whatever badge stands above it ("Garantie", "Versicherung berechnen") and
+  // whatever "auf Anfrage" row follows it; then the other lines, unless the price is on request.
+  function fallbacks(ctx, hits, main) {
     const { lows, end } = ctx;
-    if (hits.price === undefined && !ctx.onRequest) {
-      for (let i = 0; i < end; i += 1) {
-        if (!usable(ctx, i, PREV_SKIP.price)) continue;
-        let tok = priceIn(lows[i], 1000, 0, LEAD_SKIP);
-        if (!tok) continue;
-        let at = i;
-        // a price drop copied as two lines, the old price first: the second, lower amount is the price
-        const j = i + 1;
-        if (j < end && AMOUNT_ONLY.test(lows[i]) && AMOUNT_LINE.test(lows[j]) && usable(ctx, j, PREV_SKIP.price)) {
-          const next = priceIn(lows[j], 1000, 0, LEAD_SKIP);
-          if (next && next.value < tok.value && next.value >= tok.value / 2) {
-            tok = next;
-            at = j;
-          }
+    if (hits.price === undefined) {
+      const own = main.box >= 0 && main.box < end && !main.request && !ctx.labels[main.box] && ctx.owner[main.box] < 0 ? main.box : -1;
+      const dropped = own > 0 && underHeading(ctx, own) && DROP_BADGE.test(lows[own - 1]);
+      let found = own >= 0 && !(ctx.onRequestAt >= 0 && ctx.onRequestAt < own) ? priceAt(ctx, own, end, dropped ? 3 : 2, dropped) : null;
+      for (let i = 0; i < end && !found && !ctx.onRequest; i += 1) {
+        if (usable(ctx, i, PREV_SKIP.price)) found = priceAt(ctx, i, end, 1);
+      }
+      if (found) {
+        // a price row with a VAT note but without a value of its own right above the box is its label ("Preis
+        // exkl. MwSt." ⏎ a button ⏎ the amount)
+        let label = -1;
+        for (let k = found.at - 1; k >= 0 && k >= found.at - 2 && label < 0; k -= 1) {
+          const lab = ctx.labels[k];
+          if (lab && lab.field === "price" && !lab.skip && !lab.onRequest && lab.take === "next" && vatMark(lows[k]) !== null) label = k;
         }
-        hits.price = tok.value;
-        hits.priceVatExcl = vatFor(ctx, -1, at, tok);
-        break;
+        hits.price = found.tok.value;
+        hits.priceVatExcl = vatFor(ctx, label, found.at, found.tok);
       }
     }
     if (hits.km === undefined) {
@@ -1046,36 +1281,68 @@ globalThis.CarifyListing = (function () {
     }
   }
 
-  // Condition shown only as a badge or chip, from 3 lines above the title on; else the category of a
-  // breadcrumb right above the title. Lines before that (the portal's menu: "Occasionen", "Neuwagen")
-  // never count.
+  // A car that may be new: no first registration over 6 months ago and at most 1'000 km (as far as known).
+  function looksNew(hits) {
+    if (hits.km !== undefined && hits.km > 1000) return false;
+    if (hits.firstReg === undefined) return true;
+    const now = new Date();
+    const months = now.getFullYear() * 12 + now.getMonth() + 1 - (Number(hits.firstReg.slice(0, 4)) * 12 + Number(hits.firstReg.slice(5, 7)));
+    return months <= 6;
+  }
+
+  // Registered cars that the portals also list under new cars ("Startseite › Neuwagen" for a day registration).
+  const REGISTERED = /tageszulassung|vorführ|démonstration|demonstration|dimostra/;
+
+  // Condition when no Zustand row gives it. A Zustand row whose value stands a line further down ("Zustand" ⏎
+  // "Info" ⏎ "Occasion") still counts. Then the category of a breadcrumb right above the title, which only a
+  // day-registration or demo badge overrides. Then badges and chips from 3 lines above the title to the
+  // listing's first labelled data row (lines before that – the portal's menu – and the description below
+  // never count). A "new" badge only counts for a car that may be new, the short words ("Neu", "Nuovo") only
+  // right at the title and price box: on a used car they mark a new listing. Badges and links that
+  // contradict each other (a dealer's links "Neuwagen", "Occasionen") give nothing.
   function condition(ctx, main, hits) {
     const top = main.title >= 0 ? main.title : main.box;
     if (hits.isNew !== undefined || top < 0) return;
-    const from = Math.max(0, top - 3);
-    const near = Math.max(main.title, main.box) + 3;
-    for (let i = from; i < ctx.end; i += 1) {
-      if (ctx.labels[i] || ctx.owner[i] >= 0) continue;
-      const low = ctx.lows[i].replace(/[.!:]+$/, "");
-      let v = CONDITION_LINES.get(low);
-      if (v === undefined && i <= near) v = CONDITION_SHORT.get(low);
-      const glued = v === undefined ? CONDITION_GLUED.exec(ctx.lines[i]) : null;
-      if (glued) v = CONDITION_LINES.get(glued[1].toLowerCase()) ?? (i <= near ? CONDITION_SHORT.get(glued[1].toLowerCase()) : undefined);
+    const row = ctx.labels.findIndex((lab, i) => i < ctx.end && lab !== null && lab.field === "isNew" && !lab.skip);
+    for (let i = row + 1; row >= 0 && i < ctx.end && ctx.orig[i] <= ctx.orig[row] + 3 && !dataRow(ctx.labels[i]); i += 1) {
+      const v = ctx.labels[i] ? undefined : CONDITION_LINES.get(ctx.lows[i].replace(/[.!:]+$/, ""));
       if (v !== undefined) {
         hits.isNew = v;
         return;
       }
     }
-    for (let i = from; i < top; i += 1) {
+    // 3 source lines above the title (a line of key facts counts once)
+    let from = top;
+    while (from > 0 && ctx.orig[top] - ctx.orig[from - 1] <= 3) from -= 1;
+    let crumb;
+    for (let i = from; i < top && crumb === undefined; i += 1) {
       if (!/›|»| > /.test(ctx.lines[i])) continue;
-      for (const part of ctx.lows[i].split(/[›»>]/)) {
-        const v = CATEGORY.get(part.trim());
-        if (v !== undefined) {
-          hits.isNew = v;
-          return;
-        }
-      }
+      for (const part of ctx.lows[i].split(/[›»>]/)) if (crumb === undefined) crumb = CATEGORY.get(part.trim());
     }
+    const near = ctx.orig[Math.max(main.title, main.box)] + 3;
+    const fresh = looksNew(hits);
+    const seen = new Set(); // condition values of badges and links
+    let badge;
+    let badgeWord = "";
+    for (let i = from; i < ctx.end; i += 1) {
+      if (i > top && dataRow(ctx.labels[i])) break;
+      if (ctx.labels[i] || ctx.owner[i] >= 0) continue;
+      const low = ctx.lows[i].replace(/[.!:]+$/, "");
+      const glued = CONDITION_GLUED.exec(ctx.lines[i]);
+      const word = CONDITION_LINES.has(low) || CONDITION_SHORT.has(low) || !glued ? low : glued[1].toLowerCase();
+      let v = CONDITION_LINES.get(word);
+      if (v === undefined && ctx.orig[i] <= near) v = CONDITION_SHORT.get(word);
+      if (v === true && !fresh) v = undefined;
+      if (v !== undefined) {
+        if (badge === undefined) {
+          badge = v;
+          badgeWord = word;
+        }
+        seen.add(v);
+      } else if (CATEGORY.has(low)) seen.add(CATEGORY.get(low));
+    }
+    if (crumb !== undefined) hits.isNew = crumb && !(badge === false && REGISTERED.test(badgeWord));
+    else if (badge !== undefined && seen.size === 1) hits.isNew = badge;
   }
 
   // Out-of-range values are dropped; a field that stays empty after a drop gets a warning
@@ -1108,8 +1375,9 @@ globalThis.CarifyListing = (function () {
     else if (hits.make !== undefined) hits.title = cut(hits.model !== undefined ? `${hits.make} ${hits.model}` : hits.make, 120);
   }
 
-  // Pasted text → { hits, warns, titleAnchored } (titleAnchored: the title stands at the price box).
-  function extract(text) {
+  // Pasted text → { hits, warns, titleAnchored, other } (titleAnchored: the title stands at the price box;
+  // other: every price box with a title is another make's than `make`, see anchor()).
+  function extract(text, make) {
     const warns = [];
     let input = text;
     if (input.length > MAX_TEXT) {
@@ -1117,18 +1385,18 @@ globalThis.CarifyListing = (function () {
       warns.push(warning("textTruncated"));
     }
     const ctx = prepare(input);
-    const main = anchor(ctx);
+    const main = anchor(ctx, make);
     const anchored = main.title >= 0;
     ctx.end = regionEnd(ctx, main);
-    if (main.title < 0) main.title = firstTitle(ctx, ctx.end);
+    if (main.title < 0 && !main.other) main.title = firstTitle(ctx, ctx.end);
     ctx.onRequest = main.request;
     const dropped = new Set();
     const hits = labelled(ctx, dropped);
-    fallbacks(ctx, hits);
+    fallbacks(ctx, hits, main);
     condition(ctx, main, hits);
     plausible(hits, warns, dropped);
     titleFrom(ctx, main, hits);
-    return { hits, warns, titleAnchored: anchored };
+    return { hits, warns, titleAnchored: anchored, other: main.other };
   }
 
   // VAT markers; the first one counts. Group 1 = excl. VAT, else incl. VAT, so
@@ -1344,13 +1612,13 @@ globalThis.CarifyListing = (function () {
     return kw !== null ? kw : text;
   }
 
-  // fuelType: a string, an object or a list. Electric plus petrol or diesel in a list is a plug-in
-  // hybrid; such a guess gives way to a hybrid or plug-in hybrid in the page text.
+  // fuelType: a string, an object or a list. Electric plus petrol or diesel in a list is a hybrid, as
+  // parseFuel("Elektro/Benzin"); such a guess gives way to a hybrid or plug-in hybrid in the page text.
   function ldFuel(v) {
     const fuels = (Array.isArray(v) ? v.slice(0, 3) : [v]).map((x) => parseFuel(ldString(isObj(x) ? x.name : x, 100))).filter(Boolean);
     if (fuels.length < 2) return fuels.length ? { fuel: fuels[0], guess: false } : null;
     if (fuels.includes("phev")) return { fuel: "phev", guess: false };
-    if (fuels.includes("electric") && (fuels.includes("petrol") || fuels.includes("diesel"))) return { fuel: "phev", guess: true };
+    if (fuels.includes("electric") && (fuels.includes("petrol") || fuels.includes("diesel"))) return { fuel: "hybrid", guess: true };
     return { fuel: fuels.includes("hybrid") ? "hybrid" : fuels[0], guess: true };
   }
 
@@ -1446,8 +1714,15 @@ globalThis.CarifyListing = (function () {
       const ld = readLd(obj.ld, pageTitle, hint, dropped);
       const warns = [];
       plausible(ld, warns, dropped);
-      const fromText = typeof obj.text === "string" ? extract(obj.text) : { hits: {}, warns: [], titleAnchored: false };
+      // On the portals the link and the page title name the listing's make, so a price box of another make
+      // (a sponsored car or a "recently viewed" strip above the listing) is not the listing's. Without a box
+      // of that make, the text's title and price are another car's: the page title counts, the price stays
+      // empty. Elsewhere the page title may be a dealer's name.
+      const portal = HINT_HOSTS.includes(hint.host);
+      const listingMake = portal ? hint.make || (pageBrand && pageBrand.make) || "" : "";
+      const fromText = typeof obj.text === "string" ? extract(obj.text, listingMake) : { hits: {}, warns: [], titleAnchored: false, other: false };
       const t = fromText.hits;
+      if (fromText.other) for (const field of ["title", "make", "model", "price", "priceVatExcl"]) delete t[field];
       const nameBrand = ld.name ? brandOf(shortTitle(ld.name)) : null;
       const pick = (...values) => values.find((v) => v) || "";
       const make = pick(ld.make, nameBrand && nameBrand.make, t.make, pageBrand && pageBrand.make, hint.make);
@@ -1622,12 +1897,20 @@ globalThis.CarifyListing = (function () {
   // ---------------------------------------------------------------------------
 
   // Runs on the listing page in the user's browser and is serialised with Function.prototype.toString,
-  // so it must not use anything from this module. On a page that is not on AutoScout24 or Autolina it asks
-  // first. It collects schema.org JSON-LD (vehicle keys only, depth ≤ 4, ≤ 10 objects), the visible text
-  // without lines that hold an e-mail address or a phone number (they stay in the browser history with the
-  // link), the page title and the URL (no #fragment; on the two portals no query either), then opens the
-  // app with "#preis=<base64url(JSON)>". The JSON-LD is left out when the hash would get longer than the
-  // app reads (200'000 characters). No network requests and no injected scripts.
+  // so it must not use anything from this module (and comments inside it make the link longer). On a page
+  // that is not on AutoScout24 or Autolina it asks first. It collects schema.org JSON-LD (vehicle keys only,
+  // depth ≤ 4, ≤ 10 objects), the visible text, the page title and the URL, then opens the app with
+  // "#preis=<base64url(JSON)>": all of it stays in the browser history with the link. So it leaves out
+  // - text lines with an e-mail address (also "name (at) domain") or a phone number in Swiss (044 123 45 67,
+  //   0800 123 456, 0800 12 34 56) or international (+41 44 123 45 67, 0041 …, +49 (0)89 …) format, seller
+  //   and account lines ("Privatverkäufer …", "Angemeldet als …"; after the bare word also a name on the
+  //   next line: "Privatverkäufer" ⏎ "Max Muster"), street addresses ("Musterweg 7, 9999 Testhausen", "Rue de
+  //   l'Exemple 5", "Via Esempio 3") and postcode lines ("9999 Testhausen");
+  // - a page title with an e-mail address or a phone number (a webmail page);
+  // - the URL's #fragment; on the two portals the whole query, elsewhere tracking, session and token
+  //   parameters (a copy of TRACKING_PARAM) and parameters that hold contact data.
+  // The JSON-LD is left out when the hash would get longer than the app reads (200'000 characters). No
+  // network requests and no injected scripts.
   function collectListing(app) {
     try {
       var portal = /(^|\.)(autoscout24|autolina)\.ch$/.test(String(location.hostname || "").toLowerCase());
@@ -1679,17 +1962,48 @@ globalThis.CarifyListing = (function () {
           visit(JSON.parse(scripts[i].textContent), 0, null);
         } catch (e) {}
       }
-      // e-mail addresses; phone numbers in Swiss (044 123 45 67, 0800 123 456) and international
-      // (+41 44 123 45 67, 0041 …, +49 (0)89 …) formats
-      var contact = /@|(?:\+|\b00)[1-9]\d{0,2}[\s.\/-]{0,3}(?:\(0\)[\s.\/-]{0,3})?\d(?:[\s.\/-]{0,2}\d){6,12}|\b0\d{2}[\s.\/-]{0,3}\d{3}[\s.\/-]{0,3}\d{2}[\s.\/-]{0,3}\d{2}(?!\d)|\b0[89]\d{2}[\s.\/-]{0,3}\d{3}[\s.\/-]{0,3}\d{3}(?!\d)/;
+      // contact and personal data stay on the page (see above)
+      var contact = /@|[(\[{] ?(?:at|ät) ?[)\]}]|(?:\+|\b00)[1-9]\d{0,2}[\s.\/-]{0,3}(?:\(0\)[\s.\/-]{0,3})?\d(?:[\s.\/-]{0,2}\d){6,12}|\b0\d{2}[\s.\/-]{0,3}\d{3}[\s.\/-]{0,3}\d{2}[\s.\/-]{0,3}\d{2}(?!\d)|\b0[89]\d{2}[\s.\/-]{0,3}(?:\d{3}[\s.\/-]{0,3}\d{3}|\d{2}[\s.\/-]{0,3}\d{2}[\s.\/-]{0,3}\d{2})(?!\d)/i;
+      var person = /^(?:privat(?:verkäufer|anbieter|person)(?:in)?|verkäufer(?:in)?|anbieter(?:in)?|ansprechpartner(?:in)?|kontaktperson|angemeldet(?: als)?|eingeloggt(?: als)?|mein konto|mein profil|hallo|willkommen|vendeur|vendeuse|particulier|personne de contact|interlocuteur|connectée?(?: en tant que| comme)?|mon compte|mon profil|bonjour|bienvenue|venditore|venditrice|privato|privata|persona di contatto|referente|conness[oa](?: come)?|accesso effettuato(?: come)?|il mio account|il mio profilo|ciao|benvenut[oa]|private seller|seller|contact person|logged in(?: as)?|signed in(?: as)?|my account|my profile|welcome)(?![a-zà-ÿ])/;
+      var name = /^(?:[A-ZÄÖÜÉÈÀ][a-zäöüéèàâêîôûç'’.-]*\s+){1,3}[A-ZÄÖÜÉÈÀ][a-zäöüéèàâêîôûç'’-]+$/;
+      var street = /(?:(?:^|[\s,])[a-zà-ÿ\xdf-]*(?:strasse|stra\xdfe|str\.|weg|gasse|platz|allee|quai)|(?:^|,\s*)(?:rue|route|avenue|av\.|chemin|ch\.|boulevard|bd|place|impasse|via|viale|piazza|piazzale|corso|vicolo|strada|largo) [^,\d]{1,40}?) ?\d{1,4}[a-z]?(?: ?[-–] ?\d{1,4}[a-z]?)?(?=$|\s*(?:,(?!\d)|[·|;\/])|\s+\d{4}\s)|^\d{1,4}[a-z]?,? (?:rue|route|avenue|chemin|boulevard|place|impasse|allée|quai) /;
+      var place = /^(?:CH-? ?)?[1-9]\d{3} +(?!(?:Km|Kg|Ps|Kw|Nm|Chf|Fr)(?![a-zäöüéèà])|Kilo|Chilo|Jahr|Monat|Liter)[A-ZÄÖÜÉÈÀ][a-zäöüéèàâêîôûç'’.-]+(?:[ \/-]+(?:[A-Za-zÄÖÜÉÈÀäöüéèàâêîôûç'’.()-]+|\d{1,2})){0,3}$/;
       var lines = String((document.body && document.body.innerText) || "").split(/\r?\n/);
       var kept = [];
+      var named = false;
       for (var j = 0; j < lines.length; j++) {
         var line = lines[j].trim();
-        if (line && line.length <= 120 && !contact.test(line)) kept.push(line);
+        if (!line) continue;
+        var low = line.toLowerCase();
+        var who = person.exec(low);
+        var skipName = named && name.test(line);
+        named = !!who && !low.slice(who[0].length).replace(/^[\s:,–-]+/, "");
+        if (who || skipName || line.length > 120 || contact.test(line) || street.test(low) || place.test(line)) continue;
+        kept.push(line);
       }
-      var href = portal ? String(location.origin) + String(location.pathname) : String(location.href).split("#")[0];
-      var payload = { v: 1, url: href.length <= 2000 ? href : "", title: String(document.title || "").slice(0, 200), ld: ld, text: kept.join("\n").slice(0, 12000) };
+      var tracking = /^(?:utm_|mc_)|^(?:fbclid|gclid|gclsrc|dclid|gbraid|wbraid|msclkid|yclid|igshid|twclid|ttclid|_ga|_gl|_hsenc|_hsmi|mkt_tok|ref|ref_?src|referrer|referer|sid|ssid)$|sess|token|_sid$/;
+      var decode = function (s) {
+        try {
+          return decodeURIComponent(s.replace(/\+/g, " "));
+        } catch (e) {
+          return s;
+        }
+      };
+      var href = String(location.href).split("#")[0];
+      if (portal) href = String(location.origin) + String(location.pathname);
+      else {
+        var q = href.indexOf("?");
+        var pairs = q < 0 ? [] : href.slice(q + 1).split("&");
+        var params = [];
+        for (var p = 0; p < pairs.length; p++) {
+          var eq = pairs[p].indexOf("=");
+          var key = decode(eq < 0 ? pairs[p] : pairs[p].slice(0, eq)).toLowerCase();
+          if (pairs[p] && !tracking.test(key) && !contact.test(decode(eq < 0 ? "" : pairs[p].slice(eq + 1)))) params.push(pairs[p]);
+        }
+        href = (q < 0 ? href : href.slice(0, q)).replace(/;jsessionid=[^\/;]*/gi, "") + (params.length ? "?" + params.join("&") : "");
+      }
+      var title = String(document.title || "");
+      var payload = { v: 1, url: href.length <= 2000 ? href : "", title: contact.test(title) ? "" : title.slice(0, 200), ld: ld, text: kept.join("\n").slice(0, 12000) };
       var encode = function (data) {
         var json = JSON.stringify(data);
         var bin = "";

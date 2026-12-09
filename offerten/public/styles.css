@@ -697,6 +697,12 @@ textarea {
   cursor: pointer;
 }
 
+/* An item that wraps keeps its bullet on the first line (the list marker sits on the baseline of
+   the line it shares with the button, i.e. the button's first line once it is aligned to the top). */
+.checklist li > button {
+  vertical-align: top;
+}
+
 .section {
   border: 1px solid var(--line);
   border-radius: var(--r-md);
@@ -1599,8 +1605,12 @@ select.input {
   font-weight: 600;
 }
 
-.est-banner p {
+/* The text, with the result of a failed import under it; the button next to it (or below). */
+.est-banner-text {
+  display: grid;
   flex: 1 1 240px;
+  gap: 8px;
+  min-width: 0;
 }
 
 .est-readback {
@@ -2071,6 +2081,15 @@ select.input {
     border-color: Highlight;
     background: Highlight;
     color: HighlightText;
+  }
+
+  /* Not forced there, their focus ring would keep the brand colour (2.9:1 on a light Canvas): a
+     system colour instead. */
+  .chip[aria-pressed="true"]:focus-visible,
+  .est-term[aria-pressed="true"]:focus-visible,
+  .est-nav[aria-pressed="true"]:focus-visible,
+  .segmented input:checked:focus-visible + span {
+    outline-color: CanvasText;
   }
 
   .est-table tr.is-selected {

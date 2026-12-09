@@ -87,7 +87,7 @@ globalThis.CarifyPricing = (function () {
     { path: "interestPct", req: true, range: PCT },
     { path: "maintenance.monthly", req: true, range: MONEY },
     { path: "maintenance.perKmRp", req: true, range: [0, 30], unit: [0.2, 30], unitText: "in Rappen pro km" },
-    { path: "maintenance.perKmRpPer10k", req: true, range: [0, 5], unit: [0.05, 5], unitText: "in Rappen pro km je CHF 10\u2019000 Neupreis" },
+    { path: "maintenance.perKmRpPer10k", req: true, range: [0, 5], unit: [0.05, 5], unitText: "in Rappen pro km je CHF\u00a010\u2019000 Neupreis" },
     { path: "taxes.yearly", req: true, range: MONEY },
     { path: "taxes.perPs", req: true, range: MONEY },
     { path: "oneTime.registration", req: true, range: MONEY },
@@ -132,10 +132,11 @@ globalThis.CarifyPricing = (function () {
   };
 
   // Warnings per code: [level, field, text]. "fix" = check or complete the input, "info" = hint.
-  // Thousands are grouped with U+2019 like the app (CarifyFormat.number), see fmt().
+  // Numbers as in the app (see fmt()): thousands grouped with U+2019, the minus sign U+2212; a number
+  // stays on one line with its unit (U+00A0), so "CHF" and "30’000" never part on a phone.
   const WARNINGS = {
     // No rate, 0 (an emptied setting), a negative rate or one above 30 %.
-    vatFallback: ["fix", "", "MwSt-Satz fehlt oder ist unplausibel – mit 8.1 % gerechnet."],
+    vatFallback: ["fix", "", "MwSt-Satz fehlt oder ist unplausibel – mit 8.1\u00a0% gerechnet."],
     priceLow: ["fix", "price", "Preis im Inserat sehr tief – bitte prüfen."],
     priceVatExcl: ["info", "price", "Preis im Inserat exkl. MwSt – auf inkl. umgerechnet."],
     firstRegFuture: ["fix", "firstReg", "Erstzulassung liegt in der Zukunft – bitte prüfen."],
@@ -143,15 +144,15 @@ globalThis.CarifyPricing = (function () {
     ageKmMissing: ["fix", "firstReg", "Erstzulassung und Kilometerstand fehlen – Schätzung unzuverlässig."],
     newButOld: ["fix", "firstReg", "Als neu markiert, aber Erstzulassung über 6 Monate alt – mit Alter gerechnet."],
     kmFromAge: ["fix", "km", "Kilometerstand fehlt – aus dem Alter geschätzt."],
-    newButKm: ["fix", "km", "Als neu markiert, aber über 1\u2019000 km – bitte Zustand prüfen."],
+    newButKm: ["fix", "km", "Als neu markiert, aber über 1\u2019000\u00a0km – bitte Zustand prüfen."],
     newPriceImplausible: ["fix", "newPrice", "Neupreis unplausibel – bitte prüfen. Gerechnet mit Schätzung."],
     newPriceRough: ["fix", "newPrice", "Neupreis bitte eintragen – die Schätzung ist hier unsicher."],
     newPriceEstimated: ["info", "newPrice", "Neupreis geschätzt."],
     psMissing: ["info", "ps", "Leistung fehlt – Steuer ohne PS-Anteil gerechnet."],
     electric: ["info", "fuel", "Elektroauto: stärkerer Wertverlust eingerechnet."],
-    cheapBonus: ["info", "price", (v) => `Mindestmarge +${fmt(v.pct)} %-Punkte (unter CHF ${fmt(v.below)}).`],
+    cheapBonus: ["info", "price", (v) => `Mindestmarge +${fmt(v.pct)}\u00a0%-Punkte (unter CHF\u00a0${fmt(v.below)}).`],
     cheapBonusEstimated: ["info", "newPrice", "Margen-Zuschlag beruht auf geschätztem Neupreis."],
-    dealerAdjusted: ["info", "", (v) => `Händlervergütung angepasst: ${v.pct < 0 ? "-" : "+"}${fmt(Math.abs(v.pct))} % auf alle Laufzeiten.`],
+    dealerAdjusted: ["info", "", (v) => `Händlervergütung angepasst: ${v.pct < 0 ? "\u2212" : "+"}${fmt(Math.abs(v.pct))}\u00a0% auf alle Laufzeiten.`],
     dealerRequestIgnored: ["fix", "", "Händler-Wunsch nicht übernommen – Betrag bitte prüfen."],
   };
 
@@ -202,11 +203,13 @@ globalThis.CarifyPricing = (function () {
     return round2(exact);
   }
 
-  // 40000 -> "40\u2019000", 2.5 -> "2.5": thousands grouped with U+2019 (right single quotation mark)
-  // like CarifyFormat.number in the app, so lib texts and app numbers look the same side by side.
+  // 40000 -> "40\u2019000", 2.5 -> "2.5", -3 -> "\u22123": thousands grouped with U+2019 (right single
+  // quotation mark) like CarifyFormat.number, negative numbers with the minus sign U+2212 like the app's
+  // texts, so lib texts and app numbers look the same side by side. What rounds to 0 has no sign.
   function fmt(n) {
-    const [int, dec] = String(Math.abs(round2(n))).split(".");
-    return (n < 0 ? "-" : "") + int.replace(/\B(?=(\d{3})+(?!\d))/g, "\u2019") + (dec ? `.${dec}` : "");
+    const r = round2(n);
+    const [int, dec] = String(Math.abs(r)).split(".");
+    return (r < 0 ? "\u2212" : "") + int.replace(/\B(?=(\d{3})+(?!\d))/g, "\u2019") + (dec ? `.${dec}` : "");
   }
 
   // A number allowed for a parameter: within its range; a per-km tariff is 0 or within its unit range.

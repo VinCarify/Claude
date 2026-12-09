@@ -377,5 +377,221 @@
       "priceVatExcl": false,
       "newPrice": null
     }
+  },
+  "as24-de-13-price-first-dot-keyfacts": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/vw-golf-1-5-etsi-life-muster-00000101",
+    "note": "price box before the title (phone layout); key facts on one line with '·'; private seller with the name on the next line",
+    "expected": {
+      "title": "Volkswagen Golf 1.5 eTSI Life Muster DSG",
+      "make": "Volkswagen",
+      "isNew": null,
+      "firstReg": "2021-06",
+      "km": 41200,
+      "ps": 150,
+      "fuel": "petrol",
+      "gearbox": "automatic",
+      "price": 23450,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "as24-fr-03-prix-ttc-pipe": {
+    "portal": "AutoScout24.ch fr",
+    "url": "https://www.autoscout24.ch/fr/d/renault-captur-1-3-tce-140-techno-essai-00000102",
+    "note": "'Prix' ⏎ 'CHF … TTC'; key facts on one line with '|'; similar cards with '|' key facts",
+    "expected": {
+      "title": "Renault Captur 1.3 TCe 140 Techno Essai EDC",
+      "make": "Renault",
+      "isNew": false,
+      "firstReg": "2022-07",
+      "km": 28400,
+      "ps": 140,
+      "fuel": "petrol",
+      "gearbox": "automatic",
+      "price": 21890,
+      "priceVatExcl": false,
+      "newPrice": 34600
+    }
+  },
+  "as24-it-03-iva-inclusa": {
+    "portal": "AutoScout24.ch it",
+    "url": "https://www.autoscout24.ch/it/d/alfa-romeo-tonale-1-5-hybrid-ti-prova-00000103",
+    "note": "'IVA inclusa' under the price; 'Mild hybrid benzina/elettrica'; 'Prezzo di listino' row",
+    "expected": {
+      "title": "Alfa Romeo Tonale 1.5 Hybrid Ti Prova TCT",
+      "make": "Alfa Romeo",
+      "isNew": false,
+      "firstReg": "2023-03",
+      "km": 19800,
+      "ps": 160,
+      "fuel": "hybrid",
+      "gearbox": "automatic",
+      "price": 32900,
+      "priceVatExcl": false,
+      "newPrice": 49500
+    }
+  },
+  "autolina-de-04-van-commercial": {
+    "portal": "Autolina.ch de",
+    "url": "https://www.autolina.ch/de/vehicles/mercedes-benz-sprinter/0000104",
+    "note": "van: price excl. VAT first, incl. VAT below; tab table with load and weight rows",
+    "expected": {
+      "title": "Mercedes-Benz Sprinter 317 CDI Kastenwagen L2H2 Muster 9G-Tronic",
+      "make": "Mercedes-Benz",
+      "isNew": false,
+      "firstReg": "2021-11",
+      "km": 87300,
+      "ps": 170,
+      "fuel": "diesel",
+      "gearbox": "automatic",
+      "price": 38900,
+      "priceVatExcl": true,
+      "newPrice": null
+    }
+  },
+  "as24-de-14-barpreis-leasingpreis": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/hyundai-tucson-1-6-t-gdi-phev-vertex-muster-00000105",
+    "note": "'Leasingpreis' ⏎ amount above 'Barpreis' ⏎ amount",
+    "expected": {
+      "title": "Hyundai Tucson 1.6 T-GDi PHEV Vertex Muster 4WD",
+      "make": "Hyundai",
+      "isNew": false,
+      "firstReg": "2022-09",
+      "km": 36500,
+      "ps": 265,
+      "fuel": "phev",
+      "gearbox": "automatic",
+      "price": 34900,
+      "priceVatExcl": false,
+      "newPrice": 56900
+    }
+  },
+  "as24-de-15-ev-keyfacts-pipe": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/tesla-model-y-long-range-muster-00000106",
+    "note": "EV without data table: key facts on one line with '|' (EZ, km, kW, Elektro, Automat)",
+    "expected": {
+      "title": "Tesla Model Y Long Range Dual Motor AWD Muster",
+      "make": "Tesla",
+      "isNew": null,
+      "firstReg": "2022-04",
+      "km": 61000,
+      "ps": 514,
+      "fuel": "electric",
+      "gearbox": "automatic",
+      "price": 36800,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "autolina-fr-03-prix-colon": {
+    "portal": "Autolina.ch fr",
+    "url": "https://www.autolina.ch/fr/vehicles/vw-passat/0000107",
+    "note": "'Prix : CHF … TTC' and 'Prix HT : …' rows; 'Label : value' rows",
+    "expected": {
+      "title": "Volkswagen Passat Variant 2.0 TDI Business Essai",
+      "make": "Volkswagen",
+      "isNew": false,
+      "firstReg": "2019-04",
+      "km": 96000,
+      "ps": 150,
+      "fuel": "diesel",
+      "gearbox": "manual",
+      "price": 19900,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "as24-de-16-new-car-lieferbar": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/skoda-elroq-85-muster-selection-00000108",
+    "note": "new car: 'Neuwagen' badge above the title, 'Lieferbar ab 01.2027', warranty km rows",
+    "expected": {
+      "title": "Skoda Elroq 85 Muster Selection",
+      "make": "Skoda",
+      "isNew": true,
+      "firstReg": "",
+      "km": 0,
+      "ps": 286,
+      "fuel": "electric",
+      "gearbox": "automatic",
+      "price": 47290,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "as24-de-17-eintauschpraemie-description": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/skoda-octavia-combi-2-0-tdi-style-muster-00000109",
+    "note": "description with 'Preis inkl. Eintauschprämie: CHF …' below the price box",
+    "expected": {
+      "title": "Skoda Octavia Combi 2.0 TDI Style Muster DSG",
+      "make": "Skoda",
+      "isNew": false,
+      "firstReg": "2022-03",
+      "km": 48500,
+      "ps": 150,
+      "fuel": "diesel",
+      "gearbox": "automatic",
+      "price": 27900,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "as24-it-04-prezzo-con-leasing": {
+    "portal": "AutoScout24.ch it",
+    "url": "https://www.autoscout24.ch/it/d/fiat-tipo-1-6-multijet-life-prova-00000110",
+    "note": "'Prezzo con leasing' ⏎ amount above 'Prezzo in contanti' ⏎ amount",
+    "expected": {
+      "title": "Fiat Tipo 1.6 MultiJet Life Prova",
+      "make": "Fiat",
+      "isNew": false,
+      "firstReg": "2021-05",
+      "km": 44000,
+      "ps": 130,
+      "fuel": "diesel",
+      "gearbox": "manual",
+      "price": 14900,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "autolina-de-05-new-listing-badge": {
+    "portal": "Autolina.ch de",
+    "url": "https://www.autolina.ch/de/vehicles/bmw-x1/0000111",
+    "note": "used car with a 'Neu' badge (new listing) above the title; breadcrumb 'Occasionen'; no Zustand row",
+    "expected": {
+      "title": "BMW X1 sDrive 18i xLine Muster Steptronic",
+      "make": "BMW",
+      "isNew": false,
+      "firstReg": "2021-09",
+      "km": 54000,
+      "ps": 136,
+      "fuel": "petrol",
+      "gearbox": "automatic",
+      "price": 27900,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
+  },
+  "as24-de-18-garantie-badge-winterraeder": {
+    "portal": "AutoScout24.ch de",
+    "url": "https://www.autoscout24.ch/de/d/volvo-xc40-b4-plus-dark-muster-00000112",
+    "note": "'Garantie' badge right above the price box; 'Preis für Winterräder auf Anfrage' in the description",
+    "expected": {
+      "title": "Volvo XC40 B4 Plus Dark Muster AWD",
+      "make": "Volvo",
+      "isNew": false,
+      "firstReg": "2022-05",
+      "km": 29800,
+      "ps": 197,
+      "fuel": "hybrid",
+      "gearbox": "automatic",
+      "price": 38900,
+      "priceVatExcl": false,
+      "newPrice": null
+    }
   }
 }

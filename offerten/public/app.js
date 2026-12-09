@@ -1059,14 +1059,32 @@
     const hadData = state.settings.company.street || state.settings.team.length;
     if (hadData && !confirm("Bestehende Einstellungen in diesem Browser ersetzen?")) return;
     // The calculation comes in its own file: it stays unless the settings file brings one, and an
-    // example calculation never replaces a checked one.
+    // example calculation never replaces a checked one. A calculation of its own (not marked as
+    // example values) is checked as strictly as «Kalkulation importieren» – nothing missing or out of
+    // range is filled in with example values: if it is not valid, the current one stays.
     const current = state.settings.pricing;
-    const withPricing = data !== null && typeof data === "object" && Object.hasOwn(data, "pricing");
-    const keepPricing = !withPricing || (merged.pricing.example && !current.example);
+    const filePricing = data?.pricing;
+    let keepPricing = filePricing == null || (merged.pricing.example && !current.example);
+    let note = null; // how the file's own calculation went, as after «Kalkulation importieren»
+    if (filePricing != null && filePricing.example !== true) {
+      // Inside a settings file the calculation may leave out its schema; a wrong one still counts.
+      const isObject = typeof filePricing === "object" && !Array.isArray(filePricing);
+      const checked = M.mergePricing({}, isObject ? { schema: P.SCHEMA, ...filePricing } : null, today());
+      keepPricing = !checked.ok;
+      if (checked.ok) {
+        merged.pricing = checked.settings.pricing;
+        note = { ok: true, text: `Kalkulation «${merged.pricing.label}» übernommen (${checked.count} Werte) ✓` };
+      } else {
+        note = { ok: false, text: `Kalkulation in der Datei ungültig (${checked.error.replace(/\.$/, "")}) – «${current.label}» behalten` };
+      }
+    }
     if (keepPricing) merged.pricing = M.clone(current);
     // Store first: if the browser storage is full the old settings stay (the toast says why).
     if (!store.set(KEYS.settings, merged)) return;
     state.settings = merged;
+    // The toast goes after a few seconds; this stays in the settings tab (and a failure in the banner
+    // of the Preisschätzung) until the next calculation import.
+    if (note) pricingImportNote = note;
     if (!state.settings.team.some((m) => m.id === state.me)) state.me = "";
     assignMissingOwners();
     renderEditor();
@@ -1074,15 +1092,18 @@
     updateBanner();
     if ($("#settings-dialog").open) renderSettings();
     if (estimateOpen()) renderEstimate({ keepScroll: true });
-    const calc = keepPricing ? `Kalkulation «${current.label}» behalten` : `Kalkulation ersetzt durch «${merged.pricing.label}»`;
+    let calc = keepPricing ? `Kalkulation «${current.label}» behalten` : `Kalkulation ersetzt durch «${merged.pricing.label}»`;
+    if (note && !note.ok) calc = note.text;
     toast(`Einstellungen importiert${merged.label ? `: ${merged.label}` : ""} · ${calc}`);
   }
 
-  // Result of the last calculation import, shown in the settings tab until the next one.
+  // Result of the last calculation import, shown in the settings tab until the next one – a failed
+  // one also in the banner «Beispielwerte» of the Preisschätzung.
   let pricingImportNote = null; // { ok, text }
 
   function notePricingImport(ok, text) {
     pricingImportNote = { ok, text };
+    if (estimateOpen()) renderEstimateBanner();
     showPricingImportNote();
   }
 
@@ -1194,7 +1215,9 @@
     const openState = new Map([...body.querySelectorAll("details.section[id]")].map((d) => [d.id, d.open]));
     fieldCounter = 1000;
     const builders = { company: settingsCompany, team: settingsTeam, defaults: settingsDefaults, texts: settingsTexts, design: settingsDesign, catalog: settingsCatalog, pricing: settingsPricing, data: settingsData };
-    body.replaceChildren(...builders[settingsTab]());
+    // A builder leaves out a part with null (e.g. no import result yet): replaceChildren would
+    // print it as the text «null».
+    body.replaceChildren(...builders[settingsTab]().filter(Boolean));
     // Keep the sections that were open (the structure of a tab is stable, so the index is an id).
     body.querySelectorAll("details.section").forEach((d, i) => {
       d.id ||= `set-${settingsTab}-${textsLang}-${i}`;
@@ -1484,14 +1507,23 @@
 
   // Number input for a calculation value: invalid input is marked and not stored. The value from
   // before this edit (taken when the field gets the focus) stays stored while the input is invalid –
-  // never a valid prefix typed on the way ("65" passes "6") – and comes back when the field is left.
+  // never a valid prefix typed on the way ("65" passes "6", "2O" passes "2") – and comes back when
+  // the field is left.
   function pricingInput(value, onValue, read, attrs) {
     let before = read();
+    const restore = () => {
+      if (before != null && read() !== before) onValue(before);
+    };
     const input = numberInput(value, (v) => {
       const ok = v !== null && onValue(v);
       input.classList.toggle("is-invalid", !ok);
-      if (!ok && before != null && read() !== before) onValue(before);
+      if (!ok) restore();
     }, attrs);
+    // Text that is no number at all ("2O", "5 %", "1,5 Rp") never reaches the callback above.
+    input.addEventListener("input", () => {
+      const raw = input.value.trim();
+      if (raw !== "" && F.parseNumber(raw) === null) restore();
+    });
     input.addEventListener("focus", () => {
       before = read();
     });
@@ -1737,6 +1769,7 @@
   const EST_FOOT = "Richtwert: deckt Wertverlust, Zins, Unterhalt, Steuern und Einlösung des Händlers – kostendeckend, liegt bei jungen Autos oft über heutigen Abos. Kundenpreise erreichen genau die Mindestmarge – nicht tiefer offerieren. Händlervergütung vor dem Versand mit dem Händler klären.";
   const DEALER_UNREADABLE = "Händler-Wunsch nicht übernommen – Betrag bitte prüfen.";
   const HASH_UNREADABLE = "Inserat-Daten konnten nicht gelesen werden.";
+  const HASH_NO_CAR = "Keine Fahrzeugdaten gefunden – ist das ein Inserat?";
   const KNOB_CLICKED = "Nicht anklicken – in die Lesezeichenleiste ziehen.";
   const FOREIGN_LINK = "Link führt nicht zu AutoScout24 oder Autolina – bitte prüfen.";
   // Hosts of the listings the app is made for (any other https link is kept, with a note).
@@ -2601,6 +2634,9 @@
     transfer.addEventListener("click", () => {
       estTransferOpen = !estTransferOpen;
       renderTransferPanel();
+      // On a laptop screen the panel would open below the visible part of the result column: bring
+      // it into view, scrolling only as far as needed.
+      if (estTransferOpen) $("#est-transfer")?.scrollIntoView({ block: "nearest" });
     });
     const copy = h("button", { type: "button", class: "btn", id: "est-copy-button", text: "Händler-Vorschlag kopieren" });
     copy.addEventListener("click", copyDealerProposal);
@@ -2610,6 +2646,7 @@
     return h("section", { class: "est-result", id: "est-result", "aria-labelledby": "est-result-title" },
       h("h2", { class: "est-result-title", id: "est-result-title", tabindex: "-1", text: "Schätzung" }),
       h("p", { class: "sr-only", id: "est-live", "aria-live": "polite" }),
+      h("div", { id: "est-res-banner", hidden: true }),
       h("div", { class: "est-res-main", id: "est-res-main" }),
       h("div", { class: "est-actions" }, transfer, copy),
       h("div", { class: "est-transfer", id: "est-transfer", hidden: true }),
@@ -2766,7 +2803,9 @@
 
   // Why transfer and copy are not possible ("" = they are).
   function estBlocked(res) {
-    if (state.settings.pricing.example) return "Erst echte Werte importieren";
+    const p = state.settings.pricing;
+    // Example values – or an imported calculation unticked under "Werte sind geprüft".
+    if (p.example) return p.importedAt ? "Kalkulation unter Einstellungen als geprüft markieren" : "Erst echte Werte importieren";
     if (estUnreadable.size) return "Eingaben prüfen";
     if (!res || res.vehicle.price === null) return "Zuerst den Preis im Inserat eintragen";
     // The engine fell back to 8.1 %, the offer would use the stored rate: they would not match.
@@ -2824,11 +2863,13 @@
   }
 
   function estTable(res) {
-    const example = state.settings.pricing.example;
+    const p = state.settings.pricing;
+    // Example values, or an imported calculation unticked under "Werte sind geprüft".
+    const mark = p.example ? (p.importedAt ? " · UNGEPRÜFT" : " · BEISPIEL") : "";
     const na = (row) => h("td", { class: "est-num est-na", title: row.error || "Keine Angabe", text: "–" });
     return h("div", { class: "est-table-wrap" },
       h("table", { class: "est-table" },
-        h("caption", { text: `Pro Monat bei ${F.number(res.kmPerMonth)} km/Monat${example ? " · BEISPIEL" : ""}` }),
+        h("caption", { text: `Pro Monat bei ${F.number(res.kmPerMonth)} km/Monat${mark}` }),
         h("thead", {},
           h("tr", { class: "est-group-row" },
             h("td", {}),
@@ -2868,19 +2909,8 @@
       if (dealer && document.activeElement !== dealer) dealer.value = "";
     }
 
+    renderEstimateBanner();
     const parts = [];
-    if (p.example && p.importedAt) {
-      // Imported, then unticked under "Werte sind geprüft": no example values, but not cleared either.
-      const settingsBtn = button("Einstellungen öffnen", () => openSettings("pricing"), "btn-primary btn-sm", "est-open-settings");
-      parts.push(h("div", { class: "est-banner", role: "note" },
-        h("p", { text: `Kalkulation «${p.label}» ist als ungeprüft markiert – Übernahme gesperrt.` }),
-        settingsBtn));
-    } else if (p.example) {
-      const importBtn = button("Werte importieren", () => pickFile(importSettings), "btn-primary btn-sm", "est-import");
-      parts.push(h("div", { class: "est-banner", role: "note" },
-        h("p", { text: "Beispielwerte – keine echten CARIFY-Zahlen. Importiere zuerst die Kalkulations-Datei (carify-preisschaetzung…json, intern abgelegt)." }),
-        importBtn));
-    }
     const readback = readbackText(res);
     if (readback) parts.push(h("p", { class: "est-readback", text: readback }));
     const fixes = estFixes(res);
@@ -2928,6 +2958,39 @@
     }, 600);
   }
 
+  // The banner over the result: example values (with the import) or an unticked calculation. It is
+  // built again only when what it says changes, not with every result: a failed import's line is read
+  // out once and stays until the next good import (the toast goes after a few seconds).
+  function renderEstimateBanner() {
+    const box = $("#est-res-banner");
+    if (!box) return;
+    const p = state.settings.pricing;
+    const failed = p.example && !p.importedAt && pricingImportNote?.ok === false ? pricingImportNote.text : "";
+    const key = JSON.stringify([p.example, p.importedAt, p.label, failed]);
+    if (box.dataset.key === key) return;
+    box.dataset.key = key;
+    const focus = focusKey(box);
+    let banner = null;
+    if (p.example && p.importedAt) {
+      // Imported, then unticked under "Werte sind geprüft": no example values, but not cleared either.
+      banner = h("div", { class: "est-banner", role: "note" },
+        h("div", { class: "est-banner-text" }, h("p", { text: `Kalkulation «${p.label}» ist als ungeprüft markiert – Übernahme gesperrt.` })),
+        button("Einstellungen öffnen", () => openSettings("pricing"), "btn-primary btn-sm", "est-open-settings"));
+    } else if (p.example) {
+      const importBtn = button("Werte importieren", () => pickFile(importSettings, { onError: (text) => notePricingImport(false, text) }), "btn-primary btn-sm", "est-import");
+      if (failed) importBtn.setAttribute("aria-describedby", "est-import-error");
+      banner = h("div", { class: "est-banner", role: "note" },
+        h("div", { class: "est-banner-text" },
+          h("p", { text: "Beispielwerte – keine echten CARIFY-Zahlen. Importiere zuerst die Kalkulations-Datei (carify-preisschaetzung…json, intern abgelegt)." }),
+          failed ? h("p", { class: "est-set-result est-set-error", id: "est-import-error", role: "alert", text: failed }) : null),
+        importBtn);
+    }
+    box.replaceChildren(...(banner ? [banner] : []));
+    box.hidden = !banner;
+    // Failed again: the focus stays on «Werte importieren» (try another file).
+    restoreFocus(box, focus);
+  }
+
   function renderBreakdown(res, row) {
     const box = $("#est-breakdown");
     if (!box) return;
@@ -2942,7 +3005,7 @@
     const amount = (n) => (F.isNum(n) ? F.number(n) : "–");
     const change = row.startNet > 0 ? Math.round((row.endNet / row.startNet - 1) * 100) : 0;
     const body = [
-      h("p", { class: "est-bd-context", text: `Fahrzeugwert netto: ${F.chf(Math.round(row.startNet))} heute → ≈ ${F.number(Math.round(row.endNet))} nach ${mteText(row.term)} (${signed(change, pctText(Math.abs(change)))})` }),
+      h("p", { class: "est-bd-context", text: `Fahrzeugwert netto: ${F.chf(Math.round(row.startNet))} heute →\u00a0≈\u00a0${F.number(Math.round(row.endNet))} nach ${mteText(row.term)} (${signed(change, pctText(Math.abs(change)))})` }),
       h("h3", { class: "est-bd-head", text: "Händlervergütung" }),
       h("dl", { class: "est-bd-list" },
         line("Wertverlust", p.depreciationCoveragePct !== 100 ? `(${pctText(p.depreciationCoveragePct)} gedeckt)` : "", amount(c.depreciation)),
@@ -3189,7 +3252,8 @@
   function handleHash(hash) {
     if (typeof hash !== "string" || !hash.startsWith("#preis=")) return;
     // Out of the address bar at once. (The browser's history keeps the address it opened: the
-    // bookmarklet leaves out lines with an e-mail address or a phone number, see README.)
+    // bookmarklet leaves out contact lines – e-mail, phone, street address, seller or account name –
+    // and a page title with contact data, see README and collectListing.)
     if (location.hash.startsWith("#preis=")) history.replaceState(null, "", location.pathname + location.search);
     let result = null;
     try {
@@ -3211,10 +3275,17 @@
     for (const f of taken) vehicle[f] = result.vehicle[f];
     vehicle.title = visibleText(vehicle.title, 200).trim();
     vehicle.url = listingUrl(result.vehicle.url);
-    // No car in it – neither a price nor a name (a page without a listing, an empty or a crafted
-    // link): the current estimate stays as it is.
+    // No car in it – neither a price nor a name (an empty or a crafted link): the current estimate
+    // stays as it is.
     if (vehicle.price === null && !vehicle.title) {
       toast(HASH_UNREADABLE);
+      return;
+    }
+    // A name only – the page title, or the name in a portal link – and nothing about the car itself
+    // (price, first registration, km, power): most likely the button was clicked on a page that is no
+    // listing (a guide, a webmail). Nothing of it replaces the estimate, nor reaches other tabs.
+    if (vehicle.price === null && !vehicle.firstReg && vehicle.km === null && vehicle.ps === null) {
+      toast(HASH_NO_CAR);
       return;
     }
     // A new car: replace the vehicle, keep the subscription options.
