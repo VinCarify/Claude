@@ -1,0 +1,7 @@
+# Only installed for `npm run sdk-check`, never part of the connector.
+node_modules/
+package-lock.json
+
+# Local secrets for `npm run dev` against the real HubSpot account.
+.env
+.env.*
