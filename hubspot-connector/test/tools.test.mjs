@@ -46,6 +46,7 @@ test("post_reply_draft: reads the thread, then posts one comment", async () => {
     posted: true,
     threadId: "1001",
     inboxId: "111222333",
+    channel: "E-Mail",
     threadStatus: "OPEN",
     commentId: "comment-1",
     link: "https://app-eu1.hubspot.com/live-messages/1234567/inbox/1001",
@@ -59,6 +60,42 @@ test("post_reply_draft: numeric thread ID and numeric inbox ID are fine; closed 
   assert.equal(result.isError, undefined);
   assert.equal(result.structuredContent.inboxId, "111222333");
   assert.match(text(result), /status is CLOSED/);
+});
+
+test("post_reply_draft: live chat and WhatsApp threads get drafts too, with the channel named", async () => {
+  const chat = ctx();
+  const chatResult = await callTool("post_reply_draft", { threadId: "1006", draft: "Hoi! Gerne helfen wir." }, chat);
+  assert.equal(chatResult.isError, undefined);
+  assert.equal(chatResult.structuredContent.channel, "Livechat");
+  assert.equal(chat.hubspot.calls[1].comment.text.includes("Hoi! Gerne helfen wir."), true);
+  assert.doesNotMatch(text(chatResult), /24 hours/);
+
+  const wa = ctx();
+  const waResult = await callTool("post_reply_draft", { threadId: "1007", draft: "Hoi!" }, wa);
+  assert.equal(waResult.isError, undefined);
+  assert.equal(waResult.structuredContent.channel, "WhatsApp");
+  assert.match(text(waResult), /older than 24 hours/);
+});
+
+test("post_reply_draft: WhatsApp within 24 hours gets no template warning", async () => {
+  const threads = {
+    "1008": {
+      id: "1008",
+      inboxId: "111222333",
+      status: "OPEN",
+      archived: false,
+      originalChannelId: "1007",
+      latestMessageReceivedTimestamp: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+    },
+  };
+  const result = await callTool("post_reply_draft", { threadId: "1008", draft: "Hoi!" }, ctx({ threads }));
+  assert.equal(result.isError, undefined);
+  assert.doesNotMatch(text(result), /24 hours/);
+});
+
+test("post_reply_draft: thread without channel info still works", async () => {
+  const result = await callTool("post_reply_draft", { threadId: 1004, draft: "x" }, ctx());
+  assert.equal(result.structuredContent.channel, null);
 });
 
 test("post_reply_draft: configured sender actor is passed on", async () => {

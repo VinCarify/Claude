@@ -23,8 +23,8 @@ export const SERVER_INFO = Object.freeze({
 });
 
 export const INSTRUCTIONS =
-  "Puts reply drafts into HubSpot inbox threads as internal comments, so the team can review, adjust and send " +
-  "them from HubSpot. It never sends email. Find the thread with the HubSpot connector (search_conversations, " +
+  "Puts reply drafts into HubSpot inbox threads (email, forms, live chat, WhatsApp) as internal comments, so the " +
+  "team can review, adjust and send them from HubSpot. It never sends a message. Find the thread with the HubSpot connector (search_conversations, " +
   'field "threadId"), then call post_reply_draft with the complete reply. Use assign_thread only when a specific ' +
   "colleague should handle the draft. Post each draft once.";
 

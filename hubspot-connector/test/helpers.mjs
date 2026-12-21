@@ -19,11 +19,20 @@ export function makeConfig(env = {}) {
 
 export function defaultThreads() {
   return {
-    "1001": { id: "1001", inboxId: INBOX, status: "OPEN", archived: false },
+    "1001": { id: "1001", inboxId: INBOX, status: "OPEN", archived: false, originalChannelId: "1002" },
     "1002": { id: "1002", inboxId: "999", status: "OPEN", archived: false },
     "1003": { id: "1003", inboxId: INBOX, status: "CLOSED", archived: true },
     "1004": { id: "1004", inboxId: Number(INBOX), status: "CLOSED", archived: false },
     "1005": { id: "1005", status: "OPEN", archived: false },
+    "1006": { id: "1006", inboxId: INBOX, status: "OPEN", archived: false, originalChannelId: 1000 },
+    "1007": {
+      id: "1007",
+      inboxId: INBOX,
+      status: "OPEN",
+      archived: false,
+      originalChannelId: "1007",
+      latestMessageReceivedTimestamp: "2020-01-01T10:00:00Z",
+    },
   };
 }
 

@@ -13,6 +13,10 @@ Eine Netlify Function (`netlify/functions/mcp.mjs`, Pfad `/mcp`), keine Dependen
 | `post_reply_draft` | Legt einen Entwurf als internen Kommentar in einen Thread (`threadId`, `draft`, optional `to`, `subject`, `note`). |
 | `assign_thread`    | Weist einen Thread einer Person zu, HubSpot benachrichtigt sie (`threadId`, `userId` = HubSpot-User-ID).    |
 
+- Kanäle: E-Mail, Formulare, Livechat und WhatsApp. Der Kommentar ist überall intern. Das Ergebnis nennt
+  den Kanal (`channel`), damit Claude den Ton anpasst (Chat und WhatsApp kurz, ohne Signatur).
+- WhatsApp: Freitext geht nur bis 24 Stunden nach der letzten Kundennachricht. Ist sie älter, weist das
+  Ergebnis darauf hin, dass HubSpot dann ein WhatsApp-Template verlangt.
 - Threads finden und lesen läuft weiter über den offiziellen HubSpot-Connector in Claude
   (`search_conversations`, Feld `threadId`, nicht `conversationId`).
 - Vor jedem Schreiben liest der Connector den Thread und prüft, ob dessen Inbox in `ALLOWED_INBOX_IDS`
@@ -34,7 +38,7 @@ Das Repo ist **öffentlich**. Darum:
 ## Deploy auf Netlify: Checkliste
 
 1. **HubSpot Service Key** (Super Admin oder Recht «Developer tools access»):
-   Development > Keys > Service keys > Create service key.
+   Settings > Integrations > Service Keys > Create service key.
    - Name z. B. «Claude Antwortentwürfe», Scopes `conversations.read` und `conversations.write`.
    - Key kopieren (Show > Copy) und direkt in Netlify einfügen, nirgends sonst ablegen.
 2. **Netlify-Projekt:** Add new project > Import an existing project > GitHub > dieses Repo.
@@ -47,7 +51,7 @@ Das Repo ist **öffentlich**. Darum:
    | ------------------------- | ------- | -------------------------------------------------------------------------- |
    | `HUBSPOT_SERVICE_KEY`     | ja      | Service Key aus Schritt 1                                                  |
    | `CONNECTOR_TOKEN`         | ja      | Zufälliger Schlüssel, mind. 32 Zeichen (z. B. aus dem Passwortmanager)     |
-   | `ALLOWED_INBOX_IDS`       | ja      | Erlaubte Inbox-IDs, kommagetrennt, oder `*` für alle                        |
+   | `ALLOWED_INBOX_IDS`       | ja      | Erlaubte Inbox-IDs, kommagetrennt (z. B. `111,222`), oder `*` für alle      |
    | `HUBSPOT_PORTAL_ID`       | nein    | HubSpot Account-ID, für Links zum Thread                                   |
    | `HUBSPOT_UI_DOMAIN`       | nein    | `app-eu1.hubspot.com` für EU-Accounts (Standard `app.hubspot.com`)         |
    | `HUBSPOT_API_BASE`        | nein    | Standard `https://api.hubapi.com`                                          |

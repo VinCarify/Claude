@@ -21,6 +21,23 @@ import { HubSpotError } from "./hubspot.mjs";
 const THREAD_ID = /^[0-9]{1,20}$/;
 const USER_ID = /^(?:A-)?([0-9]{1,20})$/;
 
+// HubSpot's channel IDs (originalChannelId on a thread). Comments work the same on every channel.
+const CHANNELS = Object.freeze({ "1000": "Livechat", "1002": "E-Mail", "1003": "Formular", "1007": "WhatsApp" });
+// WhatsApp only allows free-text replies within 24 hours of the customer's last message.
+const WHATSAPP_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+export function channelName(thread) {
+  const id = thread?.originalChannelId;
+  if (id === undefined || id === null) return null;
+  return CHANNELS[String(id)] ?? `Kanal ${String(id).replace(/[^0-9A-Za-z_-]/g, "").slice(0, 20)}`;
+}
+
+/** True if the last customer message is known to be older than 24 hours. */
+function whatsappWindowClosed(thread, now) {
+  const received = Date.parse(thread?.latestMessageReceivedTimestamp ?? "");
+  return Number.isFinite(received) && now - received > WHATSAPP_WINDOW_MS;
+}
+
 const THREAD_ID_SCHEMA = Object.freeze({
   type: "string",
   pattern: "^[0-9]{1,20}$",
@@ -34,9 +51,9 @@ export const TOOLS = Object.freeze([
     name: "post_reply_draft",
     title: "Antwortentwurf in HubSpot ablegen",
     description:
-      "Posts a reply draft as an internal comment on a HubSpot inbox thread, so everyone working the inbox can " +
-      "review it, adjust it and send it from HubSpot. Comments are internal: the contact never sees them, and this " +
-      "tool never sends an email. Use the threadId (not the conversationId) from the HubSpot connector's " +
+      "Posts a reply draft as an internal comment on a HubSpot inbox thread (email, form, live chat or WhatsApp), " +
+      "so everyone working the inbox can review it, adjust it and send it from HubSpot. Comments are internal: the " +
+      "contact never sees them, and this tool never sends a message. Use the threadId (not the conversationId) from the HubSpot connector's " +
       "search_conversations results. Post each draft once; only threads in the inboxes this connector is set up " +
       "for are accepted.",
     inputSchema: {
@@ -48,8 +65,9 @@ export const TOOLS = Object.freeze([
           minLength: 1,
           maxLength: MAX_DRAFT_LENGTH,
           description:
-            "The complete reply exactly as it should be sent: greeting, body and signature, in the language of " +
-            "the customer. Plain text; a blank line separates paragraphs.",
+            "The complete reply exactly as it should be sent, in the language of the customer. Email and form " +
+            "threads: greeting, body and signature. Live chat and WhatsApp: short and conversational, no subject, " +
+            "no signature block. Plain text; a blank line separates paragraphs.",
         },
         to: {
           type: "string",
@@ -243,16 +261,23 @@ async function postReplyDraft(args, ctx) {
 
   const link = threadLink(ctx.config, threadId.value);
   const status = typeof target.thread.status === "string" ? target.thread.status : null;
+  const channel = channelName(target.thread);
   const data = {
     posted: true,
     threadId: threadId.value,
     inboxId: target.inboxId,
+    channel,
     threadStatus: status,
     commentId: message && typeof message.id === "string" ? message.id : null,
     link,
   };
   let summary = `Draft posted as an internal comment on thread ${threadId.value} (inbox ${target.inboxId}). The contact does not see it; a colleague sends the reply from HubSpot.`;
   if (status && status !== "OPEN") summary += ` Note: the thread status is ${status}.`;
+  if (channel === "WhatsApp" && whatsappWindowClosed(target.thread, Date.now())) {
+    summary +=
+      " Note: the customer's last WhatsApp message is older than 24 hours, so HubSpot only allows a WhatsApp " +
+      "template, not free text.";
+  }
   if (link) summary += ` Open: ${link}`;
   return okResult(summary, data);
 }
