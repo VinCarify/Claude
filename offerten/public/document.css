@@ -1288,17 +1288,18 @@ td.col-insurance {
   text-align: right;
 }
 
-/* Values stay on one line, headers may wrap, so the model column keeps the width. */
+/* Values stay on one line, headers may wrap, so the model column keeps the width. The Package Type
+   column can hold a longer free text from «Konditionen»: it wraps within its share instead. */
 .contract-table td.ct-rate,
 .contract-table td.ct-extraKm,
-.contract-table td.ct-start,
-.contract-table td.ct-plan {
+.contract-table td.ct-start {
   white-space: nowrap;
 }
 
 .contract-table th.ct-rate,
 .contract-table th.ct-extraKm,
-.contract-table th.ct-start {
+.contract-table th.ct-start,
+.contract-table th.ct-plan {
   width: 13%;
 }
 

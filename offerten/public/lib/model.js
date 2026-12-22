@@ -19,6 +19,19 @@ globalThis.CarifyModel = (function () {
   // Abo-Typ per price row / contract vehicle: fixed term or flexible
   const PLANS = ["Fix", "Flex"];
   const plan = (v) => PLANS.find((p) => p.toLowerCase() === str(v).trim().toLowerCase()) || "";
+  const sameText = (a, b) => str(a).trim().toLowerCase() === str(b).trim().toLowerCase();
+  // Package Type of a contract (Fix, Flex, Try & Buy …): the field under «Konditionen» applies to
+  // all models, a model's own Fix/Flex (e.g. from its offer row) overrides it. The contract shows
+  // it once: one line when all models share it (shared), otherwise a column in the vehicle table.
+  // The package surcharge goes with the field, or with the shared value when the field is empty.
+  function contractPackages(c, items) {
+    const base = str(c.packageType).trim();
+    const each = items.map((it) => plan(it.plan) || base);
+    const shared = each.every((p) => sameText(p, each[0])) ? (each.length ? each[0] : base) : null;
+    return { base, each, shared, charged: base || shared || "" };
+  }
+  // A contract shows the models that have a name or a rate (an empty new card is left out).
+  const contractItemShown = (it) => Boolean(str(it.model).trim() || F.isNum(it.rate));
   const isoDate = (v) => (F.parseIsoDate(str(v)) ? str(v) : "");
 
   const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -305,6 +318,15 @@ globalThis.CarifyModel = (function () {
         }));
       if (doc.contract.vatMode !== "incl") doc.contract.vatMode = "excl";
       if (!CONTRACT_KINDS.includes(doc.contract.kind)) doc.contract.kind = "new";
+      // Older drafts kept Fix/Flex per model next to the Package Type field: a value all models
+      // share that the field does not contradict moves into the field, so there is one source.
+      const c = doc.contract;
+      const plans = [...new Set(c.items.map((it) => it.plan))];
+      const field = str(c.packageType).trim();
+      if (plans.length === 1 && plans[0] && (!field || sameText(field, plans[0]))) {
+        c.packageType = field || plans[0];
+        c.items.forEach((it) => (it.plan = ""));
+      }
     }
     return doc;
   }
@@ -379,6 +401,13 @@ globalThis.CarifyModel = (function () {
       if (starts.length === 1) {
         c.start = starts[0];
         c.items.forEach((it) => (it.start = ""));
+      }
+      // Fix/Flex: one value for all picks goes into the Package Type field, different values stay
+      // with the models (they show as a column of the vehicle table).
+      const plans = [...new Set(c.items.map((it) => it.plan))];
+      if (plans.length === 1 && plans[0]) {
+        c.packageType = plans[0];
+        c.items.forEach((it) => (it.plan = ""));
       }
       doc.contractMismatch = picked.some((o) => o.km !== c.km || o.months !== c.months || (o.insurance ?? null) !== (picked[0].insurance ?? null));
     }
@@ -629,6 +658,7 @@ globalThis.CarifyModel = (function () {
     const c = doc.contract;
     const lang = doc.lang;
     const items = c.items
+      .filter(contractItemShown)
       .map((it) => ({
         qty: Math.max(1, Math.round(Number(it.qty) || 1)),
         model: str(it.model).trim(),
@@ -636,10 +666,10 @@ globalThis.CarifyModel = (function () {
         extraKmRate: F.isNum(it.extraKmRate) ? it.extraKmRate : null,
         start: isoDate(it.start) || isoDate(c.start),
         plan: plan(it.plan),
-      }))
-      .filter((it) => it.model || it.rate != null);
-    // Several models: one compact table row per model (start, Fix/Flex, rate, extra km).
+      }));
+    // Several models: one compact table row per model (start, Package Type if it differs, rate, extra km).
     const tableMode = items.length > 1;
+    const pkg = contractPackages(c, items);
     const vehicleCount = items.reduce((n, it) => n + it.qty, 0);
     const labelled = (it) => (vehicleCount > 1 ? `${it.qty}x ${it.model}` : it.model);
     const kind = CONTRACT_KINDS.includes(c.kind) ? c.kind : "new";
@@ -666,7 +696,7 @@ globalThis.CarifyModel = (function () {
     // Surcharges per vehicle (insurance upgrade, package)
     const extras = [];
     if (F.isNum(c.insuranceSurcharge)) extras.push(fill(t.contractSurchargeInsurance, { betrag: F.chf(c.insuranceSurcharge, lang) }));
-    if (F.isNum(c.packageSurcharge)) extras.push(fill(t.contractSurchargePackage, { betrag: F.chf(c.packageSurcharge, lang), paket: str(c.packageType).trim() }));
+    if (F.isNum(c.packageSurcharge)) extras.push(fill(t.contractSurchargePackage, { betrag: F.chf(c.packageSurcharge, lang), paket: pkg.charged }));
     vars.aufpreis_satz = extras.length ? ` ${fill(t.contractSurchargeText, { ...vars, liste: joinList(extras, t.listAnd) })}` : "";
     if (F.isNum(c.downPayment)) vars.aufpreis_satz += ` ${fill(t.contractDownPaymentText, { ...vars, betrag: F.chf(c.downPayment, lang) })}`;
 
@@ -694,9 +724,11 @@ globalThis.CarifyModel = (function () {
       ...(str(c.vehicleIds).trim() ? [{ label: t.contractFieldVehicleId, lines: [str(c.vehicleIds).trim()] }] : []),
       { label: t.contractFieldKm, lines: [F.isNum(c.km) ? `${each}${F.number(c.km, lang)}` : str(c.km)] },
       { label: t.contractFieldTerm, lines: [F.isNum(c.months) ? String(c.months) : str(c.months)] },
-      ...(!tableMode && single?.plan ? [{ label: t.contractFieldPlan, lines: [single.plan] }] : []),
       { label: t.contractFieldInsurance, lines: [surcharge(c.insurance, c.insuranceSurcharge)] },
-      { label: t.contractFieldPackage, lines: [surcharge(c.packageType, c.packageSurcharge)] },
+      // Package Type once: here when all models share it, otherwise as a column of the table.
+      ...(pkg.shared != null
+        ? [{ label: t.contractFieldPackage, lines: [surcharge(pkg.shared, sameText(pkg.shared, pkg.charged) ? c.packageSurcharge : null)] }]
+        : []),
     ];
 
     let table = null;
@@ -705,13 +737,13 @@ globalThis.CarifyModel = (function () {
         { key: "qty", label: t.contractColQty, cell: (it) => String(it.qty) },
         { key: "model", label: t.contractFieldModel, cell: (it) => it.model },
         { key: "start", label: startLabel, cell: (it) => startText(c, lang, it.start), when: items.some((it) => it.start) },
-        { key: "plan", label: t.contractFieldPlan, cell: (it) => it.plan, when: items.some((it) => it.plan) },
+        { key: "plan", label: t.contractFieldPackage, cell: (it, i) => pkg.each[i], when: pkg.shared == null },
         { key: "rate", label: `${t.contractColRate} (${vars.mwst})`, cell: (it) => F.chf(it.rate, lang), when: rates.length > 0 },
         { key: "extraKm", label: t.contractColExtraKm, cell: (it) => F.chf2(it.extraKmRate, lang), when: kmRates.length > 0 },
       ].filter((col) => col.when !== false);
       table = {
         columns: cols.map(({ key, label }) => ({ key, label })),
-        rows: items.map((it) => cols.map((col) => col.cell(it) || "–")),
+        rows: items.map((it, i) => cols.map((col) => col.cell(it, i) || "–")),
       };
     }
     return {
@@ -801,7 +833,24 @@ globalThis.CarifyModel = (function () {
     } else {
       const c = doc.contract;
       if (c.kind !== "takeover") need(str(c.number).trim(), "contract.number", "Vertragsnummer fehlt.");
-      if (F.isNum(c.packageSurcharge)) need(str(c.packageType).trim(), "contract.packageType", "Package Type fehlt (wegen Package-Aufpreis).");
+      // Package Type: checked on the models the contract shows (cards with a model or a rate); a
+      // model's own value is reached through its select «Package Type (falls abweichend)».
+      const shown = c.items.map((it, i) => ({ it, i })).filter(({ it }) => contractItemShown(it));
+      const pkg = contractPackages(c, shown.map(({ it }) => it));
+      const differ = (value) => shown.filter((_, k) => !sameText(pkg.each[k], value));
+      const one = shown.length === 1;
+      if (F.isNum(c.packageSurcharge)) {
+        need(pkg.charged, "contract.packageType", "Package Type fehlt (wegen Package-Aufpreis).");
+        const other = pkg.charged ? differ(pkg.charged) : [];
+        need(!other.length, other.length ? `items.${other[0].i}.plan` : "", one
+          ? `Package-Aufpreis gilt für «${pkg.charged}», das Modell hat aber «${pkg.each[0]}».`
+          : `Package-Aufpreis gilt für alle Fahrzeuge, aber nicht alle haben «${pkg.charged}».`);
+      } else if (pkg.base && shown.length && differ(pkg.base).length === shown.length) {
+        // The field is filled, but every model has its own value: the field is printed nowhere.
+        need(false, `items.${shown[0].i}.plan`, one
+          ? `Package Type «${pkg.base}» gilt nicht: Das Modell hat unten «${pkg.each[0]}».`
+          : `Package Type «${pkg.base}» gilt für kein Modell (unten abweichend gesetzt).`);
+      }
       need(doc.customer.street.trim() && doc.customer.zip.trim() && doc.customer.city.trim(), "customer.address", "Anschrift des Kunden unvollständig.");
       need(settings.company.street && settings.company.city, "settings.company", "CARIFY-Anschrift fehlt (Einstellungen → Firma).");
       need(c.start || (c.items.length > 0 && c.items.every((it) => it.start)), "contract.start", "Geplanter Abobeginn fehlt.");
