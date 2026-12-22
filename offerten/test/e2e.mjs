@@ -539,6 +539,32 @@ async function desktopFlow(browser, url) {
   assert.equal(contractPdf.pages, 1, "contract PDF has one page");
   await shot(page, "03-contract");
 
+  // Package Type once (bug: «Fix / Flex» and «Package Type» were both printed). One model: only the
+  // field. A second model with its own Fix: a table column, no extra line. Removed again: one line.
+  const items = page.locator("#sec-items");
+  const ownPackage = items.locator("select[aria-label='Package Type (falls abweichend)']");
+  const packageCount = async () => ((await previewText(page)).match(/Package Type/g) || []).length;
+  assert.equal(await ownPackage.count(), 0, "one model: no Package Type of its own");
+  await page.getByLabel("Package Type", { exact: true }).fill("Flex");
+  await settle(page);
+  assert.equal(await packageCount(), 1, "one model: Package Type once");
+  await items.getByRole("button", { name: "＋ Weiteres Modell" }).click();
+  await items.getByLabel("Fahrzeugmodell").nth(1).fill("TESTMARKE Zweites Modell - Diesel & Automatik");
+  await items.getByLabel("Aborate je Fahrzeug (CHF/Monat)").nth(1).fill("880");
+  await ownPackage.nth(1).selectOption("Fix");
+  await settle(page);
+  text = await previewText(page);
+  assert.equal(await packageCount(), 1, "models that differ: Package Type once, as a column");
+  assert.ok(!text.includes("Fix / Flex"), "no «Fix / Flex» label");
+  assert.deepEqual(await page.locator("#doc-root .contract-table td.ct-plan").allInnerTexts(), ["Flex", "Fix"]);
+  assert.equal(await page.locator(".field-hint", { hasText: "Gilt für alle Modelle, ausser unten abweichend." }).count(), 1, "the field says it applies to all models");
+  await items.getByRole("button", { name: "Entfernen" }).nth(1).click();
+  await settle(page);
+  assert.equal(await packageCount(), 1, "one model again: Package Type once");
+  assert.equal(await page.locator("#doc-root .contract-table").count(), 0, "one model again: no table");
+  assert.equal(await ownPackage.count(), 0, "one model again: no Package Type of its own");
+  assert.equal(await pageCount(page), 1, "contract still on one page");
+
   // Takeover variant
   await page.getByRole("radio", { name: "Übernahme" }).check();
   await settle(page);

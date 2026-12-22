@@ -33,7 +33,7 @@ Gut zu wissen:
 - **Katalog** ist alphabetisch sortiert (Auswahl in der Offerte und Einstellungen).
 - **Datum der Offerte** folgt automatisch dem heutigen Tag («Immer heutiges Datum»), bis es von Hand geändert wird.
 - **Abobeginn pro Fahrzeug** (optional) in Offerte und Vertrag; im Vertrag gilt sonst der Abobeginn unter «Konditionen».
-- **Fix / Flex** pro Laufzeit (Offerte) bzw. pro Modell (Vertrag); die Spalte erscheint, sobald ein Wert gesetzt ist.
+- **Fix / Flex** pro Laufzeit in der Offerte; die Spalte erscheint, sobald ein Wert gesetzt ist. Im Vertrag ist das der **Package Type** und steht nur einmal: als Zeile, wenn alle Modelle denselben haben, sonst als Spalte der Fahrzeugtabelle. Ein Vertrag aus der Offerte übernimmt Fix/Flex als Package Type; pro Modell lässt er sich nur bei mehreren Modellen abweichend setzen.
 - **Preise inkl. MwSt** = exkl. × 1.081, auf ganze Franken aufgerundet (keine Kommazahlen). Im Vertrag rechnet Umschalten exkl. ↔ inkl. alle Beträge um; Mehrkilometer (CHF/km) bleiben auf den Rappen genau.
 - **Versicherungs-Upgrade «beim Fahrzeug»** steht unter dem Modell (bei unterschiedlichen Beträgen je Laufzeit).
 - **Vertrag mit mehreren Modellen**: kompakte Tabelle; passt er nicht auf eine Seite, setzt die App Schrift und Abstände automatisch enger.

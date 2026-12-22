@@ -741,9 +741,9 @@
       priceGrid(v, change, fieldPrefix));
   }
 
-  function planSelect(value, onChange, label) {
+  function planSelect(value, onChange, label, emptyLabel = "–") {
     const sel = h("select", { class: "input input-plan", "aria-label": label },
-      [["", "–"], ...M.PLANS.map((p) => [p, p])].map(([v, l]) => h("option", { value: v, text: l, selected: v === (value || "") })));
+      [["", emptyLabel], ...M.PLANS.map((p) => [p, p])].map(([v, l]) => h("option", { value: v, text: l, selected: v === (value || "") })));
     sel.addEventListener("change", () => onChange(sel.value));
     return sel;
   }
@@ -825,7 +825,13 @@
           withList(text("Insurance-Package", c.insurance, (v) => update((x) => (x.contract.insurance = v))), d.insurancePackages),
           number("Versicherungs-Upgrade (CHF/Monat)", c.insuranceSurcharge, (v) => update((x) => (x.contract.insuranceSurcharge = v)), { hint: "Nur wenn separat verrechnet." })),
         h("div", { class: "row" },
-          withList(text("Package Type", c.packageType, (v) => update((x) => (x.contract.packageType = v)), { field: "contract.packageType" }), d.packageTypes),
+          withList(text("Package Type", c.packageType, (v) => update((x) => (x.contract.packageType = v)), {
+            field: "contract.packageType",
+            // Where a model has its own value, it wins over this field: say so here.
+            hint: c.items.length > 1
+              ? "Gilt für alle Modelle, ausser unten abweichend."
+              : c.items[0]?.plan ? `Unten beim Modell steht «${c.items[0].plan}» – das gilt im Vertrag.` : null,
+          }), d.packageTypes),
           number("Package-Aufpreis (CHF/Monat)", c.packageSurcharge, (v) => update((x) => (x.contract.packageSurcharge = v)))),
         segmented("Preise", [["excl", "exkl. MwSt"], ["incl", "inkl. MwSt"]], c.vatMode, (v) => update((x) => M.setContractVat(x, v, Number(d.vatRate) || 0), { structural: true }), {
           hint: `Beim Umschalten rechnet die App alle Beträge um (× bzw. ÷ ${F.decimal(1 + (Number(d.vatRate) || 0) / 100)}).`,
@@ -854,7 +860,11 @@
         number("Mehrkilometer (CHF/km)", it.extraKmRate, (v) => update((x) => (x.contract.items[i].extraKmRate = v)), { field: `items.${i}.extraKmRate`, attrs: { placeholder: "0.50" } })),
       h("div", { class: "row" },
         dateField("Abobeginn (falls abweichend)", it.start, (v) => update((x) => (x.contract.items[i].start = v)), { hint: "Leer = wie oben." }),
-        field("Fix / Flex", planSelect(it.plan, (v) => update((x) => (x.contract.items[i].plan = v)), "Fix oder Flex")))));
+        // Package Type has one field under «Konditionen»; a model's own Fix/Flex only where models
+        // differ (or an older draft still has one), so the contract never shows it twice.
+        c.items.length > 1 || it.plan
+          ? field("Package Type (falls abweichend)", planSelect(it.plan, (v) => update((x) => (x.contract.items[i].plan = v)), "Package Type (falls abweichend)", "wie oben"), { field: `items.${i}.plan` })
+          : h("span"))));
     return [
       ...rows,
       h("p", { class: "field-hint", text: "Ein Eintrag pro Modell. Gleiche Modelle mit «Anzahl» zusammenfassen (erscheint als «2x …»)." }),

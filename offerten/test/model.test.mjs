@@ -225,8 +225,11 @@ test("contractView: one vehicle, several of one model, model groups", () => {
   assert.equal(view.vehicleCount, 3);
   // several models: compact table, the text points to it
   assert.deepEqual(plain(view.table.columns.map((c) => c.key)), ["qty", "model", "start", "plan", "rate", "extraKm"]);
-  assert.deepEqual(plain(view.table.rows[0]), ["2", "Modell A", "November 2026", "–", `CHF${NB}1’230`, `CHF${NB}0.50`]);
+  // the models differ in Package Type (Flex from «Konditionen», Fix of its own): a column, no extra line
+  assert.equal(view.table.columns[3].label, "Package Type");
+  assert.deepEqual(plain(view.table.rows[0]), ["2", "Modell A", "November 2026", "Flex", `CHF${NB}1’230`, `CHF${NB}0.50`]);
   assert.deepEqual(plain(view.table.rows[1]), ["1", "Modell B", "Februar 2027", "Fix", `CHF${NB}949`, `CHF${NB}0.60`]);
+  assert.ok(!view.grid.some((g) => g.label === "Package Type"));
   assert.ok(text.includes("gemäss der Aufstellung oben"));
   assert.ok(text.includes("inkl. MwSt"));
   assert.ok(!view.grid.some((g) => g.label === "Fahrzeugmodell"));
@@ -361,9 +364,137 @@ test("Fix/Flex and start per vehicle go from the offer into the contract", () =>
   assert.equal(view.vehicles[0].start, "01.03.2027");
   const pick = M.offerOptions(norm).find((o) => o.months === 12);
   const contract = M.contractFromOffer(norm, [pick.key], s);
-  assert.equal(contract.contract.items[0].plan, "Fix");
+  // one Fix/Flex for all picks becomes the Package Type, not a second value per model
+  assert.equal(contract.contract.packageType, "Fix");
+  assert.equal(contract.contract.items[0].plan, "");
   assert.equal(contract.contract.start, "2027-03-01");
   assert.equal(contract.contract.items[0].start, "");
+  // picks with different Fix/Flex keep them per model
+  const short = M.offerOptions(norm).find((o) => o.months < 12);
+  const mixed = M.contractFromOffer(norm, [pick.key, short.key], s);
+  assert.deepEqual(plain(mixed.contract.items.map((it) => it.plan)), ["Fix", "Flex"]);
+});
+
+// Bug: Package Type (under «Konditionen») and Fix/Flex (per model) were both printed in the contract,
+// e.g. «Fix / Flex: Fix» above «Package Type: –», or even «Fix» and «Flex» for the same vehicle.
+test("contract shows the Package Type once (no separate Fix / Flex)", () => {
+  const s = settingsWithTeam();
+  const doc = M.newDocument("contract", s, "2026-12-22");
+  Object.assign(doc.contract, { number: "0123456", start: "2027-01-01", km: 1750, months: 12, insurance: "BUDGET", packageType: "" });
+  Object.assign(doc.contract.items[0], { model: "Modell A", rate: 990, extraKmRate: 0.5, plan: "Fix" });
+  const packageLines = (view) => view.grid.filter((g) => g.label === "Package Type").map((g) => g.lines[0]);
+  const labels = (view) => view.grid.map((g) => g.label);
+  const packageIssues = (d) => plain(M.validate(d, s).filter((i) => /Package/.test(i.message)));
+
+  // one model with its own Fix and an empty field (the reported case): one line «Fix»
+  let view = M.contractView(doc, s);
+  assert.deepEqual(plain(packageLines(view)), ["Fix"]);
+  assert.ok(!labels(view).includes("Fix / Flex"));
+  assert.equal(new Set(labels(view)).size, labels(view).length, "no label twice");
+
+  // its own value wins over the field; the field's surcharge then is not added to it, and the editor
+  // is told that the surcharge does not fit every model
+  Object.assign(doc.contract, { packageType: "Flex", packageSurcharge: 29 });
+  view = M.contractView(doc, s);
+  assert.deepEqual(plain(packageLines(view)), ["Fix"]);
+  assert.deepEqual(packageIssues(doc), [{ field: "items.0.plan", message: "Package-Aufpreis gilt für «Flex», das Modell hat aber «Fix»." }]);
+  doc.contract.items[0].plan = "";
+  view = M.contractView(doc, s);
+  assert.deepEqual(plain(packageLines(view)), ["Flex (+29 CHF)"]);
+  assert.deepEqual(packageIssues(doc), []);
+
+  // a surcharge with an empty field takes the value all models share
+  Object.assign(doc.contract, { packageType: "" });
+  doc.contract.items[0].plan = "Flex";
+  view = M.contractView(doc, s);
+  assert.deepEqual(plain(packageLines(view)), ["Flex (+29 CHF)"]);
+  assert.ok(JSON.stringify(plain(view.rateBlocks)).includes("Flex-Paket"));
+  assert.deepEqual(packageIssues(doc), []);
+  doc.contract.items[0].plan = "";
+  assert.deepEqual(packageIssues(doc), [{ field: "contract.packageType", message: "Package Type fehlt (wegen Package-Aufpreis)." }]);
+  doc.contract.packageSurcharge = null;
+
+  // several models with the same value: one line, no table column
+  doc.contract.packageType = "Flex";
+  doc.contract.items.push(Object.assign(M.newContractItem(s), { qty: 2, model: "Modell B", rate: 1100, extraKmRate: 0.6, plan: "Flex" }));
+  view = M.contractView(doc, s);
+  assert.ok(view.table);
+  assert.ok(!view.table.columns.some((c) => c.key === "plan"));
+  assert.deepEqual(plain(packageLines(view)), ["Flex"]);
+
+  // several models that differ: a column with each model's value, no line
+  doc.contract.items[1].plan = "Fix";
+  view = M.contractView(doc, s);
+  const col = view.table.columns.findIndex((c) => c.key === "plan");
+  assert.equal(view.table.columns[col].label, "Package Type");
+  assert.deepEqual(plain(view.table.rows.map((r) => r[col])), ["Flex", "Fix"]);
+  assert.deepEqual(plain(packageLines(view)), []);
+
+  // in French the column and the line use the French label
+  doc.lang = "fr";
+  view = M.contractView(doc, s);
+  assert.equal(view.table.columns[col].label, "Type de package");
+  doc.contract.items[1].plan = "";
+  view = M.contractView(doc, s);
+  assert.deepEqual(plain(view.grid.filter((g) => g.label === "Type de package").map((g) => g.lines[0])), ["Flex"]);
+});
+
+// The checklist looks at the same models as the contract and points at the value to fix.
+test("Package Type checklist: empty cards, a field no model uses, a surcharge per model", () => {
+  const s = settingsWithTeam();
+  const doc = M.newDocument("contract", s, "2026-12-22");
+  Object.assign(doc.contract, { number: "0123456", start: "2027-01-01", km: 1750, months: 12, packageType: "", packageSurcharge: 29 });
+  Object.assign(doc.contract.items[0], { model: "Modell A", rate: 990, extraKmRate: 0.5, plan: "Fix" });
+  const packageIssues = () => plain(M.validate(doc, s).filter((i) => /Package/.test(i.message)));
+  const empty = () => Object.assign(M.newContractItem(s), { plan: "" });
+
+  // an empty new card is not in the contract, so it changes nothing in the checklist
+  assert.deepEqual(packageIssues(), []);
+  doc.contract.items.push(empty());
+  assert.deepEqual(packageIssues(), []);
+  Object.assign(doc.contract, { packageType: "Flex" });
+  doc.contract.items[0].plan = "";
+  doc.contract.items[1].plan = "Fix";
+  assert.deepEqual(packageIssues(), []);
+  doc.contract.items.pop();
+
+  // a surcharge, but a model with another Package Type: the warning points at that model
+  doc.contract.items.push(Object.assign(M.newContractItem(s), { model: "Modell B", rate: 1100, extraKmRate: 0.6, plan: "Fix" }));
+  assert.deepEqual(packageIssues(), [{ field: "items.1.plan", message: "Package-Aufpreis gilt für alle Fahrzeuge, aber nicht alle haben «Flex»." }]);
+
+  // no surcharge: the field is filled, but every model has its own value
+  doc.contract.packageSurcharge = null;
+  assert.deepEqual(packageIssues(), []);
+  doc.contract.items[0].plan = "Fix";
+  assert.deepEqual(packageIssues(), [{ field: "items.0.plan", message: "Package Type «Flex» gilt für kein Modell (unten abweichend gesetzt)." }]);
+  doc.contract.items.pop();
+  assert.deepEqual(packageIssues(), [{ field: "items.0.plan", message: "Package Type «Flex» gilt nicht: Das Modell hat unten «Fix»." }]);
+  doc.contract.items[0].plan = "flex";
+  assert.deepEqual(packageIssues(), []);
+});
+
+test("older contract drafts: a Fix/Flex all models share moves into Package Type", () => {
+  const s = settingsWithTeam();
+  const draft = (packageType, plans) => {
+    const doc = M.newDocument("contract", s, "2026-12-22");
+    doc.contract.packageType = packageType;
+    doc.contract.items = plans.map((p, i) => Object.assign(M.newContractItem(s), { model: `Modell ${i + 1}`, rate: 900, plan: p }));
+    return M.normalizeDocument(JSON.parse(JSON.stringify(doc)), s).contract;
+  };
+  let c = draft("", ["Fix"]);
+  assert.equal(c.packageType, "Fix");
+  assert.deepEqual(plain(c.items.map((it) => it.plan)), [""]);
+  c = draft("flex", ["Flex", "Flex"]);
+  assert.equal(c.packageType, "flex");
+  assert.deepEqual(plain(c.items.map((it) => it.plan)), ["", ""]);
+  // a contradiction or different values stay as they are (the model's own value is shown)
+  c = draft("Flex", ["Fix"]);
+  assert.equal(c.packageType, "Flex");
+  assert.deepEqual(plain(c.items.map((it) => it.plan)), ["Fix"]);
+  c = draft("", ["Fix", "Flex"]);
+  assert.deepEqual(plain(c.items.map((it) => it.plan)), ["Fix", "Flex"]);
+  c = draft("Try & Buy", ["", ""]);
+  assert.equal(c.packageType, "Try & Buy");
 });
 
 test("offer date follows today until it is set by hand", () => {
@@ -581,7 +712,7 @@ test("Italian default texts have exactly the keys, lists, placeholders and marku
     if (deText && itText === deText) same.push(path);
   }
   // only names and labels that are the same in Italian
-  assert.deepEqual(same.sort(), ["colKm", "colPlan", "contractFieldPlan", "contractSignCarify", "whyChart.items[0].label", "whyChart.items[4].label"]);
+  assert.deepEqual(same.sort(), ["colKm", "colPlan", "contractSignCarify", "whyChart.items[0].label", "whyChart.items[4].label"]);
   // no German left in the Italian texts
   const german = /(?<!\p{L})(und|der|die|das|für|mit|pro|Sie|Ihre?|Fahrzeuge?|Monate?|Tage|Vertrag|Offerte|Versicherung|Laufzeit|inkl|exkl|MwSt|Abo)(?!\p{L})/u;
   for (const [path, text] of itLeaves) assert.doesNotMatch(text, german, path);
@@ -716,8 +847,8 @@ test("Italian contract: wording, month names, amounts and notice period", () => 
   view = M.contractView(doc, s);
   text = JSON.stringify(plain(view.rateBlocks));
   assert.deepEqual(plain(view.table.columns.map((c) => c.label)),
-    ["Quantità", "Modello del veicolo", "Inizio previsto dell’abbonamento", "Fix / Flex", "Canone (IVA inclusa)", "Km suppl. (CHF/km)"]);
-  assert.deepEqual(plain(view.table.rows[0]), ["2", "Modello A", "novembre 2026", "–", `CHF${NB}1’230`, `CHF${NB}0.50`]);
+    ["Quantità", "Modello del veicolo", "Inizio previsto dell’abbonamento", "Tipo di pacchetto", "Canone (IVA inclusa)", "Km suppl. (CHF/km)"]);
+  assert.deepEqual(plain(view.table.rows[0]), ["2", "Modello A", "novembre 2026", "Flex", `CHF${NB}1’230`, `CHF${NB}0.50`]);
   assert.deepEqual(plain(view.table.rows[1]), ["1", "Modello B", "febbraio 2027", "Fix", `CHF${NB}949`, `CHF${NB}0.60`]);
   assert.ok(text.includes("indicati nella tabella qui sopra"));
   assert.ok(text.includes("sono fatturati per km alla riconsegna (IVA inclusa) secondo la tabella."));
