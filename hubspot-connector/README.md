@@ -21,6 +21,8 @@ Eine Netlify Function (`netlify/functions/mcp.mjs`, Pfad `/mcp`), keine Dependen
   (`search_conversations`, Feld `threadId`, nicht `conversationId`).
 - Vor jedem Schreiben liest der Connector den Thread und prüft, ob dessen Inbox in `ALLOWED_INBOX_IDS`
   steht. Archivierte Threads lehnt er ab.
+- Einen abgelegten Kommentar kann der Connector weder ändern noch löschen. HubSpots API löscht nur ganze
+  Threads. Eine Korrektur kommt darum als neuer Kommentar.
 - `userId` ist die HubSpot-User-ID (`hs_internal_user_id`), nicht die Owner-ID.
 
 ## Sicherheit
@@ -68,8 +70,8 @@ Das Repo ist **öffentlich**. Darum:
    - Sign-in: «API key» bzw. «No sign-in», unter **Request headers** den Header `authorization` mit dem
      Wert `Bearer <CONNECTOR_TOKEN>`.
    - Danach können alle Mitglieder den Connector unter Settings > Connectors verbinden.
-6. **Test:** In Claude einen Entwurf in einen Test-Thread legen lassen, den Kommentar im Thread prüfen und
-   wieder löschen.
+6. **Test:** In Claude einen Entwurf in einen Test-Thread legen lassen und den Kommentar im Thread prüfen.
+   Der Kommentar bleibt stehen, darum einen Thread wählen, in dem das nicht stört.
 
 ## Lokal
 
