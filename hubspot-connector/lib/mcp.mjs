@@ -19,14 +19,16 @@ export const SUPPORTED_VERSIONS = Object.freeze([...MODERN_VERSIONS, ...LEGACY_V
 export const SERVER_INFO = Object.freeze({
   name: "carify-hubspot-connector",
   title: "CARIFY HubSpot-Entwürfe",
-  version: "1.0.0",
+  version: "1.1.0",
 });
 
 export const INSTRUCTIONS =
   "Puts reply drafts into HubSpot inbox threads (email, forms, live chat, WhatsApp) as internal comments, so the " +
-  "team can review, adjust and send them from HubSpot. It never sends a message. Find the thread with the HubSpot connector (search_conversations, " +
-  'field "threadId"), then call post_reply_draft with the complete reply. Use assign_thread only when a specific ' +
-  "colleague should handle the draft. Post each draft once.";
+  "team can review, adjust and send them from HubSpot. It never sends a message. If the skill " +
+  "hubspot-lead-antworten is available, load it first: it says what to answer. Find the thread with the HubSpot " +
+  'connector (search_conversations, field "threadId"), then call post_reply_draft with the complete reply. Replies ' +
+  "are written in the name of the CARIFY Team, never of a person; the field descriptions hold the format. Use " +
+  "assign_thread only when a specific colleague should handle the draft. Post each draft once.";
 
 export const ERRORS = Object.freeze({
   PARSE_ERROR: -32700,

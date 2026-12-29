@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import handler, { config as fnConfig } from "../netlify/functions/mcp.mjs";
-import { INBOX, TOKEN, legacyRequest, readJson } from "./helpers.mjs";
+import { DRAFT, INBOX, NOTE, TOKEN, legacyRequest, readJson } from "./helpers.mjs";
 
 const env = {
   HUBSPOT_SERVICE_KEY: "test-service-key",
@@ -44,7 +44,7 @@ test("the HubSpot client is wired with the service key and API base", async () =
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      params: { name: "post_reply_draft", arguments: { threadId: "1001", draft: "Hallo" } },
+      params: { name: "post_reply_draft", arguments: { threadId: "1001", draft: DRAFT, note: NOTE } },
     }),
     {},
     { env: { ...env, HUBSPOT_API_BASE: "https://api-eu1.hubapi.com" }, fetchImpl },

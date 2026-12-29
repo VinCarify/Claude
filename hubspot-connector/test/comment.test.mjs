@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildComment, escapeHtml, normalizeLine, normalizeMultiline, toHtmlParagraphs } from "../lib/comment.mjs";
+import {
+  buildComment,
+  buildGermanBlock,
+  escapeHtml,
+  normalizeLine,
+  normalizeMultiline,
+  splitGermanBlock,
+  toHtmlParagraphs,
+} from "../lib/comment.mjs";
 
 test("escapeHtml escapes markup characters", () => {
   assert.equal(escapeHtml(`<b>"Tom" & 'Jerry'</b>`), "&lt;b&gt;&quot;Tom&quot; &amp; &#39;Jerry&#39;&lt;/b&gt;");
@@ -25,30 +33,65 @@ test("toHtmlParagraphs splits on blank lines and keeps single breaks as <br>", (
 
 test("buildComment: header first, draft last, optional meta lines", () => {
   const { text, richText } = buildComment({
-    draft: "Grüezi Frau Muster,\n\nbesten Dank.\nVinzenz",
+    draft: "Guten Tag Frau Muster\n\nBesten Dank.\nCARIFY Team",
     to: "anna.muster@example.com",
     subject: "Ihr Flottenangebot",
-    note: "Lead kam über eine Weiterleitung.",
+    note: "Lead kam über eine Weiterleitung.\nKann raus.",
   });
   assert.equal(
     text,
     [
-      "Antwortentwurf von Claude: bitte prüfen, anpassen und senden.",
+      "Antwortentwurf von Claude: bitte prüfen",
       "An: anna.muster@example.com\nBetreff: Ihr Flottenangebot",
-      "Hinweis: Lead kam über eine Weiterleitung.",
-      "Entwurf:\nGrüezi Frau Muster,\n\nbesten Dank.\nVinzenz",
+      "Hinweis: Lead kam über eine Weiterleitung.\nKann raus.",
+      "Entwurf:\nGuten Tag Frau Muster\n\nBesten Dank.\nCARIFY Team",
     ].join("\n\n"),
   );
-  assert.ok(richText.startsWith("<p><strong>Antwortentwurf von Claude</strong>: bitte prüfen, anpassen und senden.</p>"));
+  assert.ok(richText.startsWith("<p><strong>Antwortentwurf von Claude</strong>: bitte prüfen</p>"));
   assert.ok(richText.includes("<p><strong>An:</strong> anna.muster@example.com<br><strong>Betreff:</strong> Ihr Flottenangebot</p>"));
-  assert.ok(richText.endsWith("<p><strong>Entwurf:</strong></p><p>Grüezi Frau Muster,</p><p>besten Dank.<br>Vinzenz</p>"));
+  assert.ok(richText.includes("<p><strong>Hinweis:</strong> Lead kam über eine Weiterleitung.<br>Kann raus.</p>"));
+  assert.ok(
+    richText.endsWith("<p><strong>Entwurf:</strong></p><p>Guten Tag Frau Muster</p><p>Besten Dank.<br>CARIFY Team</p>"),
+  );
 });
 
 test("buildComment without optional fields has no meta paragraph", () => {
   const { text, richText } = buildComment({ draft: "Hallo" });
-  assert.equal(text, "Antwortentwurf von Claude: bitte prüfen, anpassen und senden.\n\nEntwurf:\nHallo");
+  assert.equal(text, "Antwortentwurf von Claude: bitte prüfen\n\nEntwurf:\nHallo");
   assert.ok(!richText.includes("An:"));
   assert.ok(!richText.includes("Hinweis:"));
+});
+
+test("the German version comes last and is marked as internal", () => {
+  const germanBlock = buildGermanBlock({
+    customerMessage: "Guten Tag\n\nIst das Auto noch frei?",
+    draft: "Guten Tag\n\nJa.\n\nIhr CARIFY Team",
+  });
+  const draft = "Bonjour\n\nOui.\n\nVotre équipe CARIFY";
+  const { text, richText } = buildComment({ draft, germanBlock });
+  assert.ok(
+    text.endsWith(
+      [
+        `Entwurf:\n${draft}`,
+        "==============================\nNUR INTERN, NICHT MITSENDEN",
+        "Kundennachricht auf Deutsch:\nGuten Tag\n\nIst das Auto noch frei?",
+        "Unsere Antwort auf Deutsch:\nGuten Tag\n\nJa.\n\nIhr CARIFY Team",
+      ].join("\n\n"),
+    ),
+  );
+  assert.ok(richText.includes("<br><strong>NUR INTERN, NICHT MITSENDEN</strong></p>"));
+  assert.ok(richText.includes("<p><strong>Kundennachricht auf Deutsch:</strong><br>Guten Tag</p>"));
+  assert.ok(richText.includes("<p><strong>Unsere Antwort auf Deutsch:</strong><br>Guten Tag</p>"));
+});
+
+test("splitGermanBlock finds a German block inside the draft", () => {
+  const germanBlock = buildGermanBlock({ customerMessage: "Danke.", draft: "Gerne." });
+  assert.deepEqual(splitGermanBlock(`Bonjour\n\n${germanBlock}`), { reply: "Bonjour", germanBlock });
+  assert.deepEqual(splitGermanBlock("Bonjour\nNUR INTERN, NICHT MITSENDEN\nx"), {
+    reply: "Bonjour",
+    germanBlock: "NUR INTERN, NICHT MITSENDEN\nx",
+  });
+  assert.deepEqual(splitGermanBlock("Guten Tag\n\nDanke."), { reply: "Guten Tag\n\nDanke.", germanBlock: "" });
 });
 
 test("buildComment escapes HTML in every field", () => {
@@ -57,7 +100,9 @@ test("buildComment escapes HTML in every field", () => {
     to: '"x" <x@y.ch>',
     subject: "<b>",
     note: "a & b",
+    germanBlock: buildGermanBlock({ customerMessage: "<i>", draft: "<u>" }),
   });
+  assert.ok(!/<[iu]>/.test(richText));
   assert.ok(!richText.includes("<script>"));
   assert.ok(richText.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
   assert.ok(richText.includes("&quot;x&quot; &lt;x@y.ch&gt;"));

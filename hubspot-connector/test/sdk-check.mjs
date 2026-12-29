@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEV_CONNECTOR_TOKEN, mockEnv, startDevServer } from "../scripts/dev-server.mjs";
 import { startMockHubSpot } from "../scripts/mock-hubspot.mjs";
+import { DRAFT, NOTE } from "./helpers.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(path.join(process.env.SDK_DIR ? path.resolve(process.env.SDK_DIR) : root, "package.json"));
@@ -88,15 +89,18 @@ for (const scenario of scenarios) {
 
     const ok = await client.callTool({
       name: "post_reply_draft",
-      arguments: { threadId: "1001", draft: "Grüezi Herr Muster,\n\nbesten Dank.\n\nFreundliche Grüsse", to: "max.muster@example.com" },
+      arguments: { threadId: "1001", draft: DRAFT, note: NOTE, to: "max.muster@example.com" },
     });
     assert.notEqual(ok.isError, true, JSON.stringify(ok.content));
     assert.equal(ok.structuredContent.posted, true);
     const posted = mock.requests.slice(before).find((r) => r.method === "POST");
     assert.equal(posted.body.type, "COMMENT");
-    assert.ok(posted.body.text.endsWith("Freundliche Grüsse"));
+    assert.ok(posted.body.text.endsWith(DRAFT));
 
-    const refused = await client.callTool({ name: "post_reply_draft", arguments: { threadId: "1002", draft: "x" } });
+    const refused = await client.callTool({
+      name: "post_reply_draft",
+      arguments: { threadId: "1002", draft: DRAFT, note: NOTE },
+    });
     assert.equal(refused.isError, true);
 
     const assigned = await client.callTool({ name: "assign_thread", arguments: { threadId: "1001", userId: "12345678" } });

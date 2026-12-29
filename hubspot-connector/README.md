@@ -8,13 +8,13 @@ Eine Netlify Function (`netlify/functions/mcp.mjs`, Pfad `/mcp`), keine Dependen
 
 ## Tools
 
-| Tool               | Was es tut                                                                                                  |
-| ------------------ | ----------------------------------------------------------------------------------------------------------- |
-| `post_reply_draft` | Legt einen Entwurf als internen Kommentar in einen Thread (`threadId`, `draft`, optional `to`, `subject`, `note`). |
-| `assign_thread`    | Weist einen Thread einer Person zu, HubSpot benachrichtigt sie (`threadId`, `userId` = HubSpot-User-ID).    |
+| Tool               | Was es tut                                                                                               |
+| ------------------ | -------------------------------------------------------------------------------------------------------- |
+| `post_reply_draft` | Prüft das Format und legt den Entwurf als internen Kommentar in einen Thread (`threadId`, übrige Felder im nächsten Abschnitt). |
+| `assign_thread`    | Weist einen Thread einer Person zu, HubSpot benachrichtigt sie (`threadId`, `userId` = HubSpot-User-ID). |
 
 - Kanäle: E-Mail, Formulare, Livechat und WhatsApp. Der Kommentar ist überall intern. Das Ergebnis nennt
-  den Kanal (`channel`), damit Claude den Ton anpasst (Chat und WhatsApp kurz, ohne Signatur).
+  den Kanal (`channel`).
 - WhatsApp: Freitext geht nur bis 24 Stunden nach der letzten Kundennachricht. Ist sie älter, weist das
   Ergebnis darauf hin, dass HubSpot dann ein WhatsApp-Template verlangt.
 - Threads finden und lesen läuft weiter über den offiziellen HubSpot-Connector in Claude
@@ -24,6 +24,32 @@ Eine Netlify Function (`netlify/functions/mcp.mjs`, Pfad `/mcp`), keine Dependen
 - Einen abgelegten Kommentar kann der Connector weder ändern noch löschen. HubSpots API löscht nur ganze
   Threads. Eine Korrektur kommt darum als neuer Kommentar.
 - `userId` ist die HubSpot-User-ID (`hs_internal_user_id`), nicht die Owner-ID.
+
+## Format der Entwürfe
+
+Das Team soll den Entwurf kopieren und senden können. Weil ein Kommentar stehen bleibt, prüft
+`post_reply_draft` das Format, bevor es etwas in HubSpot schreibt (`lib/format.mjs`). Passt etwas nicht, wird
+nichts abgelegt, und die Meldung sagt, was zu ändern ist.
+
+- `draft` (Pflicht): die fertige Antwort, ohne Betreff und Varianten.
+  - Die letzte Zeile ist auf jedem Kanal die Unterschrift des Teams: `CARIFY Team`, französisch
+    `Votre équipe CARIFY`, italienisch `Il team CARIFY`. Davor steht kein Name und kein Titel.
+  - Wir-Form, also kein «ich», «I», «je» oder «mi» ausserhalb von Zitaten und Links. Knöpfe und Menüs stehen
+    darum in «», etwa «Meine Buchungen».
+  - Keine Platzhalter (`<Betrag>`, `[Datum]`, `XX`), kein Markdown, keine Emojis, keine Gedankenstriche.
+- `note` (Pflicht): höchstens 3 Zeilen und 500 Zeichen, ohne Gedankenstriche. Zuerst, worum es geht, dann
+  entweder `Kann raus.` oder `Erst klären: Person (Frage?).` Tage stehen als Datum da, nie als «heute» oder
+  «morgen».
+- `customerMessageGerman` und `draftGerman`: das Gespräch auf Deutsch, Pflicht bei jeder Fremdsprache ausser
+  Englisch und immer beide zusammen. Es steht im Kommentar unter dem Entwurf und ist als intern markiert.
+- `to` und `subject` (optional): nur wenn Empfänger oder Betreff vom Thread abweichen. Auch der Betreff steht
+  ohne Platzhalter und Gedankenstriche.
+
+Erkannt wird nur, was eindeutig ist: Namen nach einer üblichen Grussformel, gängiges Markdown und von den
+Fremdsprachen Französisch und Italienisch, an Anrede, Gruss oder Unterschrift. Kurz antworten, nichts
+Unbestätigtes zusagen und Schweizer Schreibweise stehen nur in den Feldbeschreibungen (`lib/tools.mjs`).
+Hierher gehört nur die Form. Was wir antworten (Konditionen, Zuständigkeiten, Vorlagen), steht im Skill und nie
+in diesem öffentlichen Repo.
 
 ## Sicherheit
 
@@ -100,6 +126,8 @@ antworten 405). Unterstützt:
 | 401 beim Verbinden                               | Token in Claude passt nicht zu `CONNECTOR_TOKEN`                |
 | `Connector not configured: …`                    | Env var fehlt oder ist ungültig (die Meldung nennt sie)          |
 | `Connector disabled in deploy context …`         | Aufruf auf einem Deploy Preview statt der Production-URL        |
+| Tool-Fehler `Nothing was posted. Fix this …`     | Entwurf, Hinweis oder Übersetzung passt nicht zum Format, die Meldung sagt, was zu ändern ist |
+| Tool-Fehler `… may be in the thread anyway …`    | HubSpot hat nicht rechtzeitig geantwortet. Erst im Thread nachsehen, sonst steht der Entwurf doppelt |
 | Tool-Fehler 403                                  | Service Key ohne `conversations.read` / `conversations.write`   |
 | Tool-Fehler `… which this connector may not write to` | Inbox fehlt in `ALLOWED_INBOX_IDS`                         |
 | Tool-Fehler `HubSpot has no thread …`            | `conversationId` statt `threadId` verwendet                     |

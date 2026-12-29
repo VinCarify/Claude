@@ -1,6 +1,6 @@
 {
   "name": "hubspot-connector",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Remote-MCP-Connector für Claude: legt Antwortentwürfe als interne Kommentare in HubSpot-Inbox-Threads ab (eine Netlify Function).",
   "type": "module",
