@@ -6,6 +6,10 @@ import { HubSpotError } from "../lib/hubspot.mjs";
 export const TOKEN = "test-connector-token-0123456789-abcdefghij";
 export const INBOX = "111222333";
 
+/** A reply and a note that follow the format rules. */
+export const DRAFT = "Guten Tag Herr Muster\n\nVielen Dank für Ihre Anfrage.\n\nFreundliche Grüsse\nCARIFY Team";
+export const NOTE = "Fragt nach einem Angebot.\nKann raus.";
+
 export function makeConfig(env = {}) {
   return readConfig({
     HUBSPOT_SERVICE_KEY: "test-service-key",

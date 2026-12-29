@@ -3,19 +3,22 @@
 //   assign_thread     assigns a thread to a colleague (HubSpot notifies them)
 //
 // Every call first reads the thread and checks that its inbox is allowed
-// (ALLOWED_INBOX_IDS). Tool problems come back as results with isError: true,
-// so Claude can read the message and correct itself.
+// (ALLOWED_INBOX_IDS). A draft must also follow the format rules (format.mjs).
+// Tool problems come back as results with isError: true, so Claude can read the
+// message and correct itself.
 
 import {
   MAX_DRAFT_LENGTH,
-  MAX_NOTE_LENGTH,
   MAX_SUBJECT_LENGTH,
   MAX_TO_LENGTH,
   buildComment,
+  buildGermanBlock,
   normalizeLine,
   normalizeMultiline,
+  splitGermanBlock,
 } from "./comment.mjs";
 import { isInboxAllowed, threadLink } from "./config.mjs";
+import { MAX_NOTE_LENGTH, checkFormat } from "./format.mjs";
 import { HubSpotError } from "./hubspot.mjs";
 
 const THREAD_ID = /^[0-9]{1,20}$/;
@@ -52,10 +55,11 @@ export const TOOLS = Object.freeze([
     title: "Antwortentwurf in HubSpot ablegen",
     description:
       "Posts a reply draft as an internal comment on a HubSpot inbox thread (email, form, live chat or WhatsApp), " +
-      "so everyone working the inbox can review it, adjust it and send it from HubSpot. Comments are internal: the " +
-      "contact never sees them, and this tool never sends a message. Use the threadId (not the conversationId) from the HubSpot connector's " +
-      "search_conversations results. Post each draft once; only threads in the inboxes this connector is set up " +
-      "for are accepted.",
+      "so everyone working the inbox can review it, copy it and send it from HubSpot. Comments are internal: the " +
+      "contact never sees them, and this tool never sends a message. Use the threadId (not the conversationId) from " +
+      "the HubSpot connector's search_conversations results. Only threads in the inboxes this connector is set up " +
+      "for are accepted. The format is checked first: if something does not fit, nothing is posted and the result " +
+      "says what to fix. Post each draft once, because a comment can neither be edited nor deleted.",
     inputSchema: {
       type: "object",
       properties: {
@@ -65,9 +69,16 @@ export const TOOLS = Object.freeze([
           minLength: 1,
           maxLength: MAX_DRAFT_LENGTH,
           description:
-            "The complete reply exactly as it should be sent, in the language of the customer. Email and form " +
-            "threads: greeting, body and signature. Live chat and WhatsApp: short and conversational, no subject, " +
-            "no signature block. Plain text; a blank line separates paragraphs.",
+            "The complete reply, ready to copy and send, in the customer's language (Swiss German is answered in " +
+            "standard German). On every channel, also live chat and WhatsApp: greeting, answer, closing and, as the " +
+            'last line, the team signature: "CARIFY Team" (German, English and all other languages), "Votre équipe ' +
+            'CARIFY" (French) or "Il team CARIFY" (Italian). Write as the team (wir, we, nous, noi), never as one person ' +
+            '("ich", "mir", "I", "let me know"), and never sign with a person\'s name or title. Menu names and ' +
+            "quotations go in «». Answer only what was asked, in about 120 words, on live chat and WhatsApp in one to " +
+            "three sentences. Promise nothing that nobody has confirmed (dates, availability, prices, discounts, " +
+            'refunds), unless the note holds the draft back with "Erst klären". No placeholders or variants. Plain ' +
+            "text with a blank line between paragraphs, no Markdown, emojis or dashes. German: Swiss spelling (ss), " +
+            "amounts as CHF 2'500.",
         },
         to: {
           type: "string",
@@ -79,16 +90,36 @@ export const TOOLS = Object.freeze([
         subject: {
           type: "string",
           maxLength: MAX_SUBJECT_LENGTH,
-          description: "Subject line, only if the reply needs a new or changed subject.",
+          description:
+            "Subject line in the language of the reply, only if the reply needs a new or changed subject. " +
+            "No placeholders or dashes.",
         },
         note: {
           type: "string",
           maxLength: MAX_NOTE_LENGTH,
           description:
-            "Short internal note for the colleague who reviews the draft (context, open points). Not part of the reply.",
+            "Internal note in German for the colleague who sends the reply, not part of the reply. At most three " +
+            'short lines. Line 1: what it is about, in one sentence. Line 2: "Kann raus." or "Kann raus. Danach ' +
+            'klären: Person (Frage?).", or, only if the reply must not go out yet, "Erst klären: Person (Frage?)." ' +
+            'Line 3, only if there is something to watch when sending: "Senden: ..." (deadline, CC, end of the ' +
+            'WhatsApp window). Write names and dates out, never "heute" or "morgen", the note is read later. No dashes.',
+        },
+        customerMessageGerman: {
+          type: "string",
+          maxLength: MAX_DRAFT_LENGTH,
+          description:
+            "Required if the reply is in French, Italian or any other language except German and English, otherwise " +
+            "leave it out: everything the customer wrote since our last reply, translated into German in full. Goes " +
+            "together with draftGerman; the connector shows both below the draft, marked as internal. Never put " +
+            "translations into draft.",
+        },
+        draftGerman: {
+          type: "string",
+          maxLength: MAX_DRAFT_LENGTH,
+          description: "Together with customerMessageGerman: our reply, translated into German in full.",
         },
       },
-      required: ["threadId", "draft"],
+      required: ["threadId", "draft", "note"],
       additionalProperties: false,
     },
     annotations: Object.freeze({
@@ -197,6 +228,14 @@ function readOptionalLine(args, key, max) {
   return { value };
 }
 
+function readOptionalText(args, key) {
+  if (args[key] === undefined || args[key] === null) return { value: "" };
+  if (typeof args[key] !== "string") return { error: `${key} must be text.` };
+  const value = normalizeMultiline(args[key]);
+  if (value.length > MAX_DRAFT_LENGTH) return { error: `${key} is too long (max. ${MAX_DRAFT_LENGTH} characters).` };
+  return { value };
+}
+
 /** Reads the thread and checks it may be written to. Returns {thread, inboxId} or {error}. */
 async function loadWritableThread(ctx, threadId) {
   let thread;
@@ -229,33 +268,54 @@ async function loadWritableThread(ctx, threadId) {
 
 async function postReplyDraft(args, ctx) {
   const threadId = readThreadId(args);
-  if (threadId.error) return errorResult(threadId.error);
-
-  if (typeof args.draft !== "string") return errorResult("draft must be the reply text.");
-  const draft = normalizeMultiline(args.draft);
-  if (draft === "") return errorResult("draft is empty.");
-  if (draft.length > MAX_DRAFT_LENGTH) return errorResult(`draft is too long (max. ${MAX_DRAFT_LENGTH} characters).`);
-
+  const draft = readOptionalText(args, "draft");
+  const note = readOptionalText(args, "note");
+  const customerMessageGerman = readOptionalText(args, "customerMessageGerman");
+  const draftGerman = readOptionalText(args, "draftGerman");
   const to = readOptionalLine(args, "to", MAX_TO_LENGTH);
-  if (to.error) return errorResult(to.error);
   const subject = readOptionalLine(args, "subject", MAX_SUBJECT_LENGTH);
-  if (subject.error) return errorResult(subject.error);
+  for (const { error } of [threadId, draft, note, customerMessageGerman, draftGerman, to, subject]) {
+    if (error) return errorResult(error);
+  }
 
-  let note = "";
-  if (args.note !== undefined && args.note !== null) {
-    if (typeof args.note !== "string") return errorResult("note must be text.");
-    note = normalizeMultiline(args.note);
-    if (note.length > MAX_NOTE_LENGTH) return errorResult(`note is too long (max. ${MAX_NOTE_LENGTH} characters).`);
+  const { reply, germanBlock } = splitGermanBlock(draft.value);
+  if (reply === "") return errorResult("draft must be the reply text.");
+  const problems = checkFormat({
+    reply,
+    subject: subject.value,
+    note: note.value,
+    germanBlock,
+    customerMessageGerman: customerMessageGerman.value,
+    draftGerman: draftGerman.value,
+  });
+  if (problems.length > 0) {
+    return errorResult(["Nothing was posted. Fix this and call the tool again:", ...problems].join("\n- "));
   }
 
   const target = await loadWritableThread(ctx, threadId.value);
   if (target.error) return errorResult(target.error);
 
-  const comment = buildComment({ draft, to: to.value, subject: subject.value, note });
+  const comment = buildComment({
+    draft: reply,
+    to: to.value,
+    subject: subject.value,
+    note: note.value,
+    germanBlock:
+      customerMessageGerman.value && draftGerman.value
+        ? buildGermanBlock({ customerMessage: customerMessageGerman.value, draft: draftGerman.value })
+        : germanBlock,
+  });
   let message;
   try {
     message = await ctx.hubspot.postComment(threadId.value, { ...comment, senderActorId: ctx.config.senderActorId });
   } catch (err) {
+    // The comment may exist although no answer came back, and a second one cannot be deleted.
+    if (["timeout", "network", "upstream"].includes(err?.kind)) {
+      return errorResult(
+        "HubSpot did not answer properly, and the comment may be in the thread anyway. Wait a minute, look for this " +
+          'draft in the thread ("Antwortentwurf von Claude") and post it again only if it is missing.',
+      );
+    }
     return errorResult(describeHubSpotError(err, threadId.value));
   }
 

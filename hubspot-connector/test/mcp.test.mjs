@@ -1,7 +1,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ERRORS, LEGACY_VERSIONS, SUPPORTED_VERSIONS, decodeHeaderValue, handleMcpRequest } from "../lib/mcp.mjs";
-import { MODERN, TOKEN, deps, legacyRequest, makeConfig, modernMeta, modernRequest, readJson } from "./helpers.mjs";
+import {
+  ERRORS,
+  LEGACY_VERSIONS,
+  SERVER_INFO,
+  SUPPORTED_VERSIONS,
+  decodeHeaderValue,
+  handleMcpRequest,
+} from "../lib/mcp.mjs";
+import {
+  DRAFT,
+  MODERN,
+  NOTE,
+  TOKEN,
+  deps,
+  legacyRequest,
+  makeConfig,
+  modernMeta,
+  modernRequest,
+  readJson,
+} from "./helpers.mjs";
 
 // ---------------------------------------------------------------------------
 // HTTP layer
@@ -157,7 +175,7 @@ test("legacy tools/call posts the comment", async () => {
         jsonrpc: "2.0",
         id: 7,
         method: "tools/call",
-        params: { name: "post_reply_draft", arguments: { threadId: "1001", draft: "Grüezi\n\nDanke." } },
+        params: { name: "post_reply_draft", arguments: { threadId: "1001", draft: DRAFT, note: NOTE } },
       },
       { headers: { "mcp-protocol-version": "2025-06-18" } },
     ),
@@ -169,7 +187,7 @@ test("legacy tools/call posts the comment", async () => {
   assert.equal(body.result.structuredContent.posted, true);
   assert.equal("resultType" in body.result, false);
   const post = d.hubspot.calls.find((c) => c.op === "postComment");
-  assert.ok(post.comment.text.endsWith("Entwurf:\nGrüezi\n\nDanke."));
+  assert.ok(post.comment.text.endsWith(`Entwurf:\n${DRAFT}`));
 });
 
 // ---------------------------------------------------------------------------
@@ -200,7 +218,7 @@ test("modern tools/list is cacheable and complete", async () => {
 test("modern tools/call returns resultType and structured content", async () => {
   const d = deps();
   const res = await handleMcpRequest(
-    modernRequest("tools/call", { name: "post_reply_draft", arguments: { threadId: "1001", draft: "Hallo" } }),
+    modernRequest("tools/call", { name: "post_reply_draft", arguments: { threadId: "1001", draft: DRAFT, note: NOTE } }),
     d,
   );
   assert.equal(res.status, 200);
@@ -208,7 +226,7 @@ test("modern tools/call returns resultType and structured content", async () => 
   assert.equal(result.resultType, "complete");
   assert.equal(result.structuredContent.threadId, "1001");
   assert.equal(result.structuredContent.link, "https://app-eu1.hubspot.com/live-messages/1234567/inbox/1001");
-  assert.equal(result._meta["io.modelcontextprotocol/serverInfo"].version, "1.0.0");
+  assert.equal(result._meta["io.modelcontextprotocol/serverInfo"].version, SERVER_INFO.version);
 });
 
 test("modern ping and unknown method (404)", async () => {
@@ -258,7 +276,7 @@ test("modern: Mcp-Name may be base64 encoded", async () => {
   const res = await handleMcpRequest(
     modernRequest(
       "tools/call",
-      { name: "post_reply_draft", arguments: { threadId: "1001", draft: "x" } },
+      { name: "post_reply_draft", arguments: { threadId: "1001", draft: DRAFT, note: NOTE } },
       { headers: { "mcp-name": encoded } },
     ),
     deps(),
